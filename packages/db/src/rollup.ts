@@ -1,5 +1,5 @@
 import { periodBounds, periodKey, type PeriodType } from "@analytics/shared";
-import type { SqlExecutor, SqlParam } from "./executor";
+import type { SqlExecutor, SqlParam, SqlStatement } from "./executor";
 
 export type ScopeType = "shop" | "category" | "brand";
 export type AggregatedPeriodType = PeriodType;
@@ -73,13 +73,17 @@ async function replacePeriod(
   key: string,
   rows: MetricRow[],
 ): Promise<number> {
-  await executor.run(
-    "DELETE FROM aggregated_metrics WHERE period_type = ? AND period_key = ?",
-    [periodType, key],
-  );
+  // Аудит C2: один batch вместо N отдельных run() — 1 subrequest на период
+  const statements: SqlStatement[] = [
+    {
+      sql: "DELETE FROM aggregated_metrics WHERE period_type = ? AND period_key = ?",
+      params: [periodType, key],
+    },
+  ];
   for (const row of rows) {
-    await executor.run(INSERT_SQL, metricParams(row, periodType, key));
+    statements.push({ sql: INSERT_SQL, params: metricParams(row, periodType, key) });
   }
+  await executor.batch(statements);
   return rows.length;
 }
 
@@ -139,17 +143,10 @@ interface DayScopeRow {
   reviews_total: number | null;
 }
 
-async function fetchDayScope(
-  executor: SqlExecutor,
-  date: string,
-  scopeType: ScopeType,
-  scopeExpr: string,
-  groupExpr: string,
-): Promise<DayScopeRow[]> {
-  return executor.all<DayScopeRow>(
-    `SELECT
-       '${scopeType}' AS scope_type,
-       CAST(${scopeExpr} AS TEXT) AS scope_ref,
+async function fetchDayScope(executor: SqlExecutor, date: string): Promise<DayScopeRow[]> {
+  // Аудит H4: один UNION ALL вместо трёх полных сканов daily_snapshots за дату
+  // (3 subrequest → 1). Бренды без имени (brand IS NULL) не агрегируем.
+  const aggregates = `
        COUNT(DISTINCT ds.product_id) AS product_count,
        AVG(ds.price) AS avg_price,
        MIN(ds.price) AS min_price,
@@ -157,12 +154,27 @@ async function fetchDayScope(
        AVG(ds.in_stock) * 100.0 AS in_stock_pct,
        AVG(CASE WHEN ds.old_price IS NOT NULL AND ds.old_price > ds.price THEN 1.0 ELSE 0.0 END) * 100.0 AS discount_sku_pct,
        AVG(ds.rating) AS avg_rating,
-       COALESCE(SUM(ds.reviews_count), 0) AS reviews_total
-     FROM daily_snapshots ds
-     JOIN products p ON p.id = ds.product_id
-     WHERE ds.date = ?
-     GROUP BY ${groupExpr}`,
-    [date],
+       COALESCE(SUM(ds.reviews_count), 0) AS reviews_total`;
+
+  return executor.all<DayScopeRow>(
+    `SELECT 'shop' AS scope_type, CAST(p.shop_id AS TEXT) AS scope_ref,${aggregates}
+       FROM daily_snapshots ds
+       JOIN products p ON p.id = ds.product_id
+      WHERE ds.date = ?
+      GROUP BY p.shop_id
+      UNION ALL
+      SELECT 'category' AS scope_type, CAST(p.category_id AS TEXT) AS scope_ref,${aggregates}
+       FROM daily_snapshots ds
+       JOIN products p ON p.id = ds.product_id
+      WHERE ds.date = ?
+      GROUP BY p.category_id
+      UNION ALL
+      SELECT 'brand' AS scope_type, p.brand AS scope_ref,${aggregates}
+       FROM daily_snapshots ds
+       JOIN products p ON p.id = ds.product_id
+      WHERE ds.date = ? AND p.brand IS NOT NULL
+      GROUP BY p.brand`,
+    [date, date, date],
   );
 }
 
@@ -173,17 +185,9 @@ async function fetchDayScope(
 export async function rollupDay(executor: SqlExecutor, date: string): Promise<number> {
   assertDateKey(date);
 
-  const shopRows = await fetchDayScope(executor, date, "shop", "p.shop_id", "p.shop_id");
-  const categoryRows = await fetchDayScope(
-    executor,
-    date,
-    "category",
-    "p.category_id",
-    "p.category_id",
-  );
-  const brandRows = await fetchDayScope(executor, date, "brand", "p.brand", "p.brand");
+  const scopeRows = await fetchDayScope(executor, date);
 
-  const rows: MetricRow[] = [...shopRows, ...categoryRows, ...brandRows].map((row) => {
+  const rows: MetricRow[] = scopeRows.map((row) => {
     const avgPrice = num(row.avg_price);
     const avgRating = num(row.avg_rating);
     return {
@@ -448,8 +452,20 @@ export async function checkIngestFreshness(
     : Number.POSITIVE_INFINITY;
   const stale = finishedAt == null || ageMs > options.maxAgeHours * 3_600_000;
 
+  // Аудит H6: не плодим failed-строки при повторных запусках за 24 часа
+  const lastFreshness = await executor.all<{ started_at: string | null }>(
+    `SELECT started_at FROM ingest_runs
+      WHERE shop_id = ? AND source = 'freshness'
+      ORDER BY id DESC LIMIT 1`,
+    [shop.id],
+  );
+  const lastFreshnessAt = lastFreshness[0]?.started_at ?? null;
+  const alreadyLogged =
+    lastFreshnessAt != null &&
+    options.now.getTime() - new Date(lastFreshnessAt).getTime() < 24 * 3_600_000;
+
   let logged = false;
-  if (stale) {
+  if (stale && !alreadyLogged) {
     const message =
       finishedAt == null
         ? "Успешных ingest еще не было"

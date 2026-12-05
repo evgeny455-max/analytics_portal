@@ -6,7 +6,6 @@ import {
 } from "@analytics/shared";
 import { extractTastyProduct } from "./nuxt-payload";
 import { slugifyRu, tagsForTastyProduct } from "./tags";
-import { TASTY_BRAND } from "./constants";
 
 export class ParseProductError extends Error {
   constructor(message: string) {
@@ -25,7 +24,9 @@ interface LdOffer {
 interface LdProduct {
   "@type"?: string | string[];
   name?: string;
+  description?: string;
   brand?: { name?: string } | string;
+  image?: string | string[];
   offers?: LdOffer[] | LdOffer;
   aggregateRating?: { ratingValue?: string | number; reviewCount?: string | number } | Array<unknown>;
 }
@@ -87,6 +88,40 @@ function parseLeftovers(value: unknown): number | null {
     return match ? Number(match[0]) : null;
   }
   return null;
+}
+
+/**
+ * Аудит H2: `leftovers` — текстовый статус ("ещё есть в наличии",
+ * "почти закончился", "закончился"). Числовой остаток здесь не ищем —
+ * сохраняем статус и признак "кончился".
+ */
+function parseStockLevel(value: unknown): { level: string | null; outOfStock: boolean } {
+  if (typeof value !== "string") return { level: null, outOfStock: false };
+  const level = value.trim().slice(0, 40);
+  return { level: level.length > 0 ? level : null, outOfStock: /законч/i.test(value) };
+}
+
+/** Аудит H1: оценка Q-грейдера 0..100 (0 = не оценен). */
+function normalizeQGrade(value: unknown): number | null {
+  const q = toNumber(value);
+  if (q == null || q <= 0 || q > 100) return null;
+  return Math.round(q);
+}
+
+/** Аудит H1: шкала вкуса 1..5. */
+function normalizeScale(value: unknown): number | null {
+  const n = toNumber(value);
+  if (n == null || n <= 0 || n > 5) return null;
+  return Math.round(n);
+}
+
+function stripHtml(input: string): string {
+  return input
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function availabilityToStock(availability: string | undefined): boolean | null {
@@ -153,6 +188,10 @@ function matchOffer(offers: LdOffer[], title: string, grams: number | null): LdO
   return undefined;
 }
 
+/**
+ * Аудит C5/H3: brand у аксессуаров в данных отсутствует (JSON-LD name=""),
+ * поэтому честно возвращаем null, а не приписываем "Tasty Coffee".
+ */
 function readBrand(ld: LdProduct | null): string | null {
   const brand = ld?.brand;
   if (typeof brand === "string" && brand.trim()) return brand.trim();
@@ -169,6 +208,28 @@ function readAggregate(ld: LdProduct | null): { rating: number | null; reviews: 
     rating: normalizeRating(aggregate.ratingValue),
     reviews: normalizeCount(aggregate.reviewCount),
   };
+}
+
+/**
+ * Аудит C5: принимаем URL оффера только если это https и он с того же origin,
+ * что и страница товара (защита от посторонних ссылок в справочнике).
+ */
+function safeOfferUrl(offerUrl: string | undefined, pageUrl: URL): string | null {
+  if (!offerUrl || !/^https:\/\//i.test(offerUrl)) return null;
+  try {
+    return new URL(offerUrl).origin === pageUrl.origin ? offerUrl : null;
+  } catch {
+    return null;
+  }
+}
+
+function pickHttpsImage(...candidates: Array<string | undefined>): string | null {
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && /^https:\/\//i.test(candidate)) {
+      return candidate.slice(0, 1000);
+    }
+  }
+  return null;
 }
 
 /**
@@ -199,11 +260,33 @@ export function parseTastyProductPage(html: string, pageUrl: string): ProductRec
   }
 
   const ldAggregate = readAggregate(ld);
-  const brand = readBrand(ld) ?? TASTY_BRAND;
+  const brand = readBrand(ld);
   const rating = normalizeRating(product?.rating ?? ldAggregate.rating);
   const reviewsCount = normalizeCount(product?.reviews_count ?? ldAggregate.reviews);
   const tags = product ? tagsForTastyProduct(product) : [];
   const stock = parseLeftovers(product?.leftovers);
+  const { level: stockLevel, outOfStock } = parseStockLevel(product?.leftovers);
+
+  // Аудит H2: "закончился" в leftovers — товар отсутствует, даже если
+  // JSON-LD availability это не отражает.
+  const inStockFallback = product ? !product.is_archive && !outOfStock : true;
+
+  // Аудит H1: аналитические поля справочника
+  const ratingQ = normalizeQGrade(product?.rating_q);
+  const sourness = normalizeScale(product?.sourness);
+  const saturation = normalizeScale(product?.saturation);
+  const merchantSku =
+    typeof product?.sku === "string" && product.sku.trim()
+      ? product.sku.trim().slice(0, 50)
+      : null;
+  const descriptionShort =
+    [product?.mini_description, ld?.description]
+      .map((value) => (typeof value === "string" ? stripHtml(value).slice(0, 500) : ""))
+      .find((value) => value.length > 0) ?? null;
+  const imageUrl = pickHttpsImage(
+    Array.isArray(ld?.image) ? ld.image[0] : ld?.image,
+    product?.images?.find((image) => typeof image === "string"),
+  );
 
   const firstOfferPrice = offers
     .map((offer) => toNumber(offer.price))
@@ -214,7 +297,6 @@ export function parseTastyProductPage(html: string, pageUrl: string): ProductRec
   }
 
   const productName = product?.name ?? ld?.name ?? externalId;
-  const inStockFallback = product ? !product.is_archive : true;
   const optionValues = product?.measurable_option?.values ?? [];
   const variants: VariantDraft[] = [];
 
@@ -226,14 +308,11 @@ export function parseTastyProductPage(html: string, pageUrl: string): ProductRec
       const oldCandidate =
         (value.discount_percent ?? 0) > 0 ? toNumber(value.price_without_discount) : null;
       const oldPrice = oldCandidate != null && oldCandidate > price ? round2(oldCandidate) : null;
+      const offerUrl = safeOfferUrl(offer?.url, url);
       const variantUrl =
         index === 0
           ? canonicalBase
-          : (offer?.url && /^https?:/i.test(offer.url)
-              ? offer.url
-              : grams != null
-                ? `${canonicalBase}/${grams}g`
-                : canonicalBase);
+          : (offerUrl ?? (grams != null ? `${canonicalBase}/${grams}g` : canonicalBase));
       const suffix = grams != null ? `${grams}g` : slugifyRu(value.title) || `v${index + 1}`;
 
       variants.push({
@@ -261,7 +340,7 @@ export function parseTastyProductPage(html: string, pageUrl: string): ProductRec
         price: round2(price),
         old_price: null,
         in_stock: availabilityToStock(offer.availability) ?? inStockFallback,
-        url: offer.url && /^https?:/i.test(offer.url) ? offer.url : canonicalBase,
+        url: safeOfferUrl(offer.url, url) ?? canonicalBase,
       });
     }
   }
@@ -298,9 +377,16 @@ export function parseTastyProductPage(html: string, pageUrl: string): ProductRec
       old_price: variant.old_price,
       in_stock: variant.in_stock,
       stock,
+      stock_level: stockLevel,
       rating,
       reviews_count: reviewsCount,
       tags,
+      merchant_sku: merchantSku,
+      rating_q: ratingQ,
+      sourness,
+      saturation,
+      description_short: descriptionShort,
+      image_url: imageUrl,
     } satisfies ProductRecord;
   });
 }

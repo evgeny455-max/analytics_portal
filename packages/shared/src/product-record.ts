@@ -1,9 +1,31 @@
 import { z } from "zod";
 
-export const CATEGORY_SLUGS = ["coffee", "tea", "accessories"] as const;
+export const CATEGORY_SLUGS = [
+  "coffee",
+  "tea",
+  "accessories",
+  "chocolate",
+  "giftbox",
+] as const;
 export type CategorySlug = (typeof CATEGORY_SLUGS)[number];
 
+/** Единый источник человекочитаемых названий категорий (аудит M2). */
+export const CATEGORY_LABELS: Record<CategorySlug, string> = {
+  coffee: "Кофе",
+  tea: "Чай",
+  accessories: "Аксессуары",
+  chocolate: "Шоколад",
+  giftbox: "Подарочные наборы",
+};
+
 export const CategorySlugSchema = z.enum(CATEGORY_SLUGS);
+
+/** Только https (аудит C5: защита от javascript: и прочих схем в href). */
+const httpsUrl = z
+  .string()
+  .url()
+  .max(1000)
+  .refine((value) => value.startsWith("https://"), "ожидается https URL");
 
 /**
  * Одна запись = одна фасовка товара (SKU).
@@ -14,9 +36,10 @@ export const ProductRecordSchema = z
     external_id: z.string().min(1).max(200),
     sku: z.string().min(1).max(220),
     name: z.string().min(1).max(500),
-    brand: z.string().min(1).max(200),
+    /** null = бренд неизвестен (аудит H3: у аксессуаров бренда в данных нет) */
+    brand: z.string().min(1).max(200).nullable(),
     category: CategorySlugSchema,
-    url: z.string().url().max(1000),
+    url: httpsUrl,
     weight_g: z.number().int().positive().nullable(),
     price: z.number().nonnegative(),
     old_price: z.number().nonnegative().nullable(),
@@ -25,6 +48,22 @@ export const ProductRecordSchema = z
     rating: z.number().min(0).max(5).nullable(),
     reviews_count: z.number().int().nonnegative().nullable(),
     tags: z.array(z.string().min(1).max(80)).max(50),
+
+    // ---- Аналитика из __NUXT_DATA__ (аудит H1) ----
+    /** Артикул магазина ("4АФ001") */
+    merchant_sku: z.string().min(1).max(50).nullable().default(null),
+    /** Оценка Q-грейдера 0..100 (0 = не оценен → null) */
+    rating_q: z.number().int().min(0).max(100).nullable().default(null),
+    /** Кислотность 1..5 */
+    sourness: z.number().int().min(0).max(5).nullable().default(null),
+    /** Плотность 1..5 */
+    saturation: z.number().int().min(0).max(5).nullable().default(null),
+    /** Краткое описание (дескрипторы вкуса) */
+    description_short: z.string().min(1).max(500).nullable().default(null),
+    image_url: httpsUrl.nullable().default(null),
+
+    // ---- Статус остатков (аудит H2: "закончился", "почти закончился") ----
+    stock_level: z.string().min(1).max(40).nullable().default(null),
   })
   .refine((r) => r.old_price === null || r.old_price >= r.price, {
     message: "old_price не может быть меньше price",

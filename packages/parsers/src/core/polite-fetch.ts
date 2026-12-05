@@ -29,6 +29,9 @@ export class HttpError extends Error {
   }
 }
 
+/** Аудит M4: лимит размера ответа (враждебный/сломанный сайт не съест память). */
+const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
+
 /**
  * Вежливый загрузчик: последовательные запросы, случайная пауза
  * между ними, ретраи с backoff, реалистичный User-Agent.
@@ -93,7 +96,41 @@ export class PoliteFetcher implements HtmlFetcher {
           throw new HttpError(url, status);
         }
 
-        const html = await response.text();
+        const contentLength = Number(response.headers.get("content-length") ?? "");
+        if (Number.isFinite(contentLength) && contentLength > MAX_RESPONSE_BYTES) {
+          throw new Error(
+            `Ответ слишком большой: ${contentLength} байт (лимит ${MAX_RESPONSE_BYTES})`,
+          );
+        }
+
+        // Аудит M4: потоковое чтение с капом 5 МБ
+        let html: string;
+        const body = response.body;
+        if (body) {
+          const reader = body.getReader();
+          const decoder = new TextDecoder();
+          let received = 0;
+          let text = "";
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            received += value.byteLength;
+            if (received > MAX_RESPONSE_BYTES) {
+              await reader.cancel();
+              throw new Error(
+                `Ответ превысил ${MAX_RESPONSE_BYTES} байт для ${url}`,
+              );
+            }
+            text += decoder.decode(value, { stream: true });
+          }
+          html = text + decoder.decode();
+        } else {
+          html = await response.text();
+          if (html.length > MAX_RESPONSE_BYTES) {
+            throw new Error(`Ответ превысил ${MAX_RESPONSE_BYTES} байт для ${url}`);
+          }
+        }
+
         return {
           url,
           status,

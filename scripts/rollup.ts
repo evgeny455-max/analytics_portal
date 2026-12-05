@@ -7,6 +7,7 @@ import {
   rollupRange,
   type SqlExecutor,
   type SqlParam,
+  type SqlStatement,
 } from "@analytics/db";
 
 type TypeFilter = "all" | "day" | "month" | "quarter" | "year";
@@ -99,7 +100,15 @@ function findD1File(explicit?: string): string {
     );
   }
 
-  const candidates: string[] = [];
+  // Все миграции проекта — актуальная база должна содержать их все
+  // (защита от осиротевших файлов после смены database_id в конфиге).
+  const migrationsDir = path.resolve("packages/db/migrations");
+  const requiredMigrations = fs
+    .readdirSync(migrationsDir)
+    .filter((name) => name.endsWith(".sql"))
+    .sort();
+
+  const candidates: Array<{ file: string; mtime: number }> = [];
   const walk = (directory: string, depth: number): void => {
     if (depth > 4) return;
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
@@ -110,26 +119,37 @@ function findD1File(explicit?: string): string {
         entry.name.endsWith(".sqlite") &&
         !entry.name.startsWith("metadata")
       ) {
-        candidates.push(full);
+        try {
+          const probe = new DatabaseSync(full);
+          const hasProducts = probe
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'products'")
+            .get();
+          const applied = hasProducts
+            ? probe.prepare("SELECT name FROM d1_migrations").all() as Array<{ name: string }>
+            : [];
+          probe.close();
+          if (!hasProducts) continue;
+          const appliedNames = new Set(applied.map((row) => row.name));
+          if (requiredMigrations.every((name) => appliedNames.has(name))) {
+            candidates.push({ file: full, mtime: fs.statSync(full).mtimeMs });
+          }
+        } catch {
+          // не наш файл — пропускаем
+        }
       }
     }
   };
   walk(root, 0);
 
-  for (const candidate of candidates) {
-    try {
-      const probe = new DatabaseSync(candidate);
-      const row = probe
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'products'")
-        .get();
-      probe.close();
-      if (row) return candidate;
-    } catch {
-      // не наш файл — пропускаем
-    }
+  if (candidates.length === 0) {
+    throw new Error(
+      "Не найдена локальная D1 со всеми применёнными миграциями. " +
+        "Выполните `pnpm db:migrate:local` или укажите --db.",
+    );
   }
 
-  throw new Error("Не найден файл локальной D1 с таблицей products. Укажите --db.");
+  candidates.sort((a, b) => b.mtime - a.mtime);
+  return candidates[0]!.file;
 }
 
 class NodeSqliteExecutor implements SqlExecutor {
@@ -142,6 +162,21 @@ class NodeSqliteExecutor implements SqlExecutor {
   async run(sql: string, params: SqlParam[] = []): Promise<{ changes?: number }> {
     const result = this.db.prepare(sql).run(...params);
     return { changes: Number(result.changes ?? 0) };
+  }
+
+  /** Аудит C2: локально — в одной транзакции. */
+  async batch(statements: SqlStatement[]): Promise<void> {
+    if (statements.length === 0) return;
+    this.db.exec("BEGIN");
+    try {
+      for (const statement of statements) {
+        this.db.prepare(statement.sql).run(...(statement.params ?? []));
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 }
 

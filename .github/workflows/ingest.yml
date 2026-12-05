@@ -47,6 +47,8 @@ jobs:
           INGEST_TOKEN: ${{ secrets.INGEST_TOKEN }}
           # Опционально: HTTP/SOCKS-прокси, если IP GitHub блокируются магазином
           PROXY_URL: ${{ secrets.PROXY_URL }}
+          # Аудит M1: ввод workflow_dispatch — только через env (не в shell)
+          LIMIT_INPUT: ${{ github.event.inputs.limit }}
         run: |
           set -euo pipefail
           if [ -z "${INGEST_URL}" ] || [ -z "${INGEST_TOKEN}" ]; then
@@ -54,11 +56,11 @@ jobs:
             exit 1
           fi
 
-          LIMIT="${{ github.event.inputs.limit }}"
-          if [ -n "$LIMIT" ]; then
-            echo "Тестовый прогон: limit=${LIMIT} (без делистинга)"
-            pnpm ingest --endpoint "$INGEST_URL" --token "$INGEST_TOKEN" --limit "$LIMIT"
+          # Аудит C6: чанки по 250 — в лимит CPU (10 мс) бесплатного Pages-функции
+          if [ -n "$LIMIT_INPUT" ]; then
+            echo "Тестовый прогон: limit=$LIMIT_INPUT (без делистинга)"
+            pnpm ingest --endpoint "$INGEST_URL" --token "$INGEST_TOKEN" --chunk-size 250 --limit "$LIMIT_INPUT"
           else
             echo "Полный прогон (full-run, разрешает делистинг)"
-            pnpm ingest --endpoint "$INGEST_URL" --token "$INGEST_TOKEN" --all
+            pnpm ingest --endpoint "$INGEST_URL" --token "$INGEST_TOKEN" --chunk-size 250 --all
           fi

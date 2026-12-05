@@ -15,6 +15,18 @@ export const TAG_LABELS: Record<string, string> = {
   "coffee-machine": "Для кофемашины",
   drip: "Дрип-пакеты",
   capsules: "Кофе в капсулах",
+  washed: "Мытый",
+  natural: "Натуральный",
+  blend: "Смесь",
+  lowcaf: "Лоу-каф",
+  // Способы заваривания (cooking_methods) — slug через slugifyRu
+  // ("Турка" совпадает с used_for-тегом turka — объединены в один бейдж)
+  "espresso-mashina": "Эспрессо-машина",
+  aeropress: "Аэропресс",
+  "french-press": "Френч-пресс",
+  "geyzernaya-kofevarka": "Гейзерная кофеварка",
+  "kapelnaya-kofevarka": "Капельная кофеварка",
+  puover: "Пуровер",
   "black-tea": "Черный чай",
   "green-tea": "Зеленый чай",
   "white-tea": "Белый чай",

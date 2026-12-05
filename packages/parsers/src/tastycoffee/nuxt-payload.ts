@@ -48,6 +48,29 @@ export interface TastyProduct {
   leftovers?: number | string | null;
   leftover_text?: string | null;
   sku?: string | null;
+
+  // ---- Аналитика (аудит H1/H2) ----
+  /** Оценка Q-грейдера 0..100 (0 = не оценен) */
+  rating_q?: number | null;
+  /** Кислотность 1..5 */
+  sourness?: number | null;
+  /** Плотность 1..5 */
+  saturation?: number | null;
+  /** Способ обработки: "мытый" / "натуральный" / "смесь" */
+  processing_method?: string | null;
+  /** Краткое описание с дескрипторами вкуса (HTML) */
+  mini_description?: string | null;
+  /** Галерея (первая — обложка) */
+  images?: string[] | null;
+  /** Способы заваривания */
+  cooking_methods?: Array<{ name?: string } | null> | null;
+  is_decaf?: boolean;
+  is_lowcaf?: boolean;
+  is_for_milk?: boolean;
+  is_simple_capsule?: boolean;
+  is_dolce_gusto_capsule?: boolean;
+  is_simple_drip?: boolean;
+  is_brew_bag_drip?: boolean;
 }
 
 const SPECIAL_VALUES = new Map<number, unknown>([
@@ -90,6 +113,10 @@ export function decodeNuxtDataArray(array: unknown[]): unknown {
     const result: Record<string, unknown> = {};
     seen.set(index, result);
     for (const [key, raw] of Object.entries(value)) {
+      // M5: защита от prototype pollution через вредоносный payload
+      if (key === "__proto__" || key === "constructor" || key === "prototype") {
+        continue;
+      }
       result[key] = typeof raw === "number" ? resolveIndex(raw) : raw;
     }
     return result;

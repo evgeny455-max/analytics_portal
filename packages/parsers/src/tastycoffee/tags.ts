@@ -51,6 +51,13 @@ const USED_FOR_TAGS: Record<string, string> = {
   "Specialty tea": "specialty-tea",
 };
 
+/** Способ обработки кофейного зерна → slug. */
+const PROCESSING_TAGS: Record<string, string> = {
+  мытый: "washed",
+  натуральный: "natural",
+  смесь: "blend",
+};
+
 /** Подписи для UI приходят из общего словаря @analytics/shared. */
 export { TAG_LABELS } from "@analytics/shared";
 
@@ -69,6 +76,20 @@ export function tagsForTastyProduct(product: TastyProduct): string[] {
 
   if (product.week_special) {
     tags.add("week-special");
+  }
+
+  // ---- Аудит H1: обработка, флаги типов, способы заваривания ----
+  if (product.processing_method) {
+    tags.add(PROCESSING_TAGS[product.processing_method] ?? slugifyRu(product.processing_method));
+  }
+  if (product.is_decaf) tags.add("decaf");
+  if (product.is_lowcaf) tags.add("lowcaf");
+  if (product.is_for_milk) tags.add("milk");
+  if (product.is_simple_capsule || product.is_dolce_gusto_capsule) tags.add("capsules");
+  if (product.is_simple_drip || product.is_brew_bag_drip) tags.add("drip");
+  for (const method of product.cooking_methods ?? []) {
+    const name = method?.name?.trim();
+    if (name) tags.add(slugifyRu(name));
   }
 
   return [...tags].filter(Boolean);

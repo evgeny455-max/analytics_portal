@@ -133,7 +133,7 @@ Workflow: `.github/workflows/ingest.yml`.
 ## 6. Проверка после деплоя
 
 ```bash
-# 1. API жив и видит D1
+# 1. API жив и видит D1 (health кэшируется на edge на 60 секунд)
 curl https://<project>.pages.dev/api/health
 
 # 2. Ручной тестовый ingest (5 карточек) — из GitHub Actions с limit=5
@@ -146,6 +146,17 @@ wrangler d1 execute analytics-db --remote -c apps/web/wrangler.toml \
 wrangler d1 execute analytics-db --remote -c apps/web/wrangler.toml \
   --command "SELECT period_type, period_key, COUNT(*) FROM aggregated_metrics GROUP BY 1,2"
 ```
+
+Замечания по лимитам (после техаудита):
+
+- GitHub Actions шлет чанки по **250 SKU** (`--chunk-size 250`), чтобы
+  укладываться в CPU-лимит бесплатных Pages Functions (10 мс).
+- `/api/health` не делает `COUNT(*)` (D1 тарифицирует их как rows read) и
+  кэшируется на edge (`Cache-Control: max-age=60`).
+- Категории парсера: `coffee`, `tea`, `accessories`, `chocolate`, `giftbox`
+  (остальные разделы sitemap — blog/community/internal — не товары).
+- Миграция `0002_audit_improvements.sql` пересоздает products/daily_snapshots
+  с переносом данных: безопасно и для пустой, и для наполненной базы.
 
 ## 7. Rollup / backfill
 

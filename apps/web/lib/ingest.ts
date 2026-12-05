@@ -1,5 +1,7 @@
 import {
+  CATEGORY_LABELS,
   TAG_LABELS,
+  type CategorySlug,
   type IngestPayload,
   type IngestResponse,
   type ProductRecord,
@@ -17,25 +19,46 @@ export class IngestError extends Error {
   }
 }
 
-const CATEGORY_NAMES: Record<string, string> = {
-  coffee: "Кофе",
-  tea: "Чай",
-  accessories: "Аксессуары",
-};
-
 /** Лимит bound-параметров D1 — 100, поэтому SKU в SELECT пачками по 90. */
 const SELECT_SKU_CHUNK = 90;
 /** Размер группы товаров: ограничивает размер одного db.batch(). */
 const GROUP_SIZE = 100;
+
+/**
+ * Аудит H5: все записи группы (продукты + теги + снимки) — в ОДНОМ
+ * атомарном db.batch(). Идентификаторы новых версий не нужны в JS:
+ * теги и снимки ссылаются на текущую версию через скалярный подзапрос
+ * по (shop_id, sku) — индекс idx_products_current_sku.
+ */
+const CURRENT_ID_SQL = `(SELECT id FROM products WHERE shop_id = ? AND is_current = 1 AND sku = ?)`;
+
+const PRODUCT_INSERT_SQL = `INSERT INTO products (
+  shop_id, category_id, sku, external_id, name, brand, url, weight_g,
+  image_url, merchant_sku, rating_q, sourness, saturation, description_short,
+  valid_from, is_current, first_seen_at, last_seen_at, is_active
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1)`;
+
+const PRODUCT_UPDATE_INPLACE_SQL = `UPDATE products
+    SET category_id = ?, external_id = ?, name = ?, brand = ?, url = ?, weight_g = ?,
+        image_url = ?, merchant_sku = ?, rating_q = ?, sourness = ?, saturation = ?,
+        description_short = ?, last_seen_at = MAX(last_seen_at, ?), is_active = 1,
+        updated_at = datetime('now')
+  WHERE id = ?`;
 
 interface ProductRow {
   id: number;
   sku: string;
   external_id: string;
   name: string;
-  brand: string;
+  brand: string | null;
   url: string;
   weight_g: number | null;
+  image_url: string | null;
+  merchant_sku: string | null;
+  rating_q: number | null;
+  sourness: number | null;
+  saturation: number | null;
+  description_short: string | null;
   category_id: number;
   valid_from: string;
   first_seen_at: string;
@@ -92,6 +115,7 @@ export async function ingestBatch(
 
   try {
     // Дедупликация SKU внутри чанка: последняя запись побеждает.
+    // Аудит M10: дубликаты пишутся в warnings, но НЕ понижают статус прогона.
     const unique = new Map<string, ProductRecord>();
     for (const record of payload.products) {
       if (unique.has(record.sku)) {
@@ -127,13 +151,12 @@ export async function ingestBatch(
     await db
       .prepare(
         `UPDATE ingest_runs
-            SET status = ?, finished_at = ?, pages_fetched = ?,
+            SET status = 'ok', finished_at = ?, pages_fetched = ?,
                 products_created = ?, products_updated = ?,
                 snapshots_upserted = ?, errors = ?
           WHERE id = ?`,
       )
       .bind(
-        warnings.length > 0 ? "partial" : "ok",
         new Date().toISOString(),
         payload.pages_fetched ?? null,
         counters.created,
@@ -185,7 +208,13 @@ async function ensureCategories(
           `INSERT OR IGNORE INTO categories (shop_id, slug, name, sort_order)
            VALUES (?, ?, ?, ?)`,
         )
-        .bind(shopId, slug, CATEGORY_NAMES[slug] ?? slug, (index + 1) * 10),
+        // Аудит M2: названия — единый источник @analytics/shared
+        .bind(
+          shopId,
+          slug,
+          CATEGORY_LABELS[slug as CategorySlug] ?? slug,
+          (index + 1) * 10,
+        ),
     );
     await db.batch(inserts);
   }
@@ -218,8 +247,9 @@ async function ingestGroup(
   for (const skuChunk of chunk(group.map((record) => record.sku), SELECT_SKU_CHUNK)) {
     const result = await db
       .prepare(
-        `SELECT id, sku, external_id, name, brand, url, weight_g, category_id,
-                valid_from, first_seen_at
+        `SELECT id, sku, external_id, name, brand, url, weight_g, image_url,
+                merchant_sku, rating_q, sourness, saturation, description_short,
+                category_id, valid_from, first_seen_at
            FROM products
           WHERE shop_id = ? AND is_current = 1 AND sku IN (${placeholders(skuChunk.length)})`,
       )
@@ -228,8 +258,9 @@ async function ingestGroup(
     for (const row of result.results ?? []) existing.set(row.sku, row);
   }
 
-  // 2. Справочник: вставка новых SKU, обновление версий (SCD-2)
+  // 2. Один атомарный batch: справочник (SCD-2) + теги + снимки
   const statements: D1Statement[] = [];
+
   for (const record of group) {
     const categoryId = categoryIds.get(record.category);
     if (categoryId == null) {
@@ -237,15 +268,11 @@ async function ingestGroup(
     }
 
     const current = existing.get(record.sku);
+
     if (!current) {
       statements.push(
         db
-          .prepare(
-            `INSERT INTO products
-               (shop_id, category_id, sku, external_id, name, brand, url, weight_g,
-                valid_from, is_current, first_seen_at, last_seen_at, is_active)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1)`,
-          )
+          .prepare(PRODUCT_INSERT_SQL)
           .bind(
             shopId,
             categoryId,
@@ -255,157 +282,152 @@ async function ingestGroup(
             record.brand,
             record.url,
             record.weight_g,
+            record.image_url,
+            record.merchant_sku,
+            record.rating_q,
+            record.sourness,
+            record.saturation,
+            record.description_short,
             dateKey,
             dateKey,
             dateKey,
           ),
       );
       counters.created += 1;
-      continue;
+    } else {
+      // Аудит H1: новые справочные поля участвуют в SCD-2 проверке медленных атрибутов
+      const changed =
+        current.category_id !== categoryId ||
+        current.external_id !== record.external_id ||
+        current.name !== record.name ||
+        (current.brand ?? null) !== (record.brand ?? null) ||
+        current.url !== record.url ||
+        (current.weight_g ?? null) !== (record.weight_g ?? null) ||
+        (current.image_url ?? null) !== (record.image_url ?? null) ||
+        (current.merchant_sku ?? null) !== (record.merchant_sku ?? null) ||
+        (current.rating_q ?? null) !== (record.rating_q ?? null) ||
+        (current.sourness ?? null) !== (record.sourness ?? null) ||
+        (current.saturation ?? null) !== (record.saturation ?? null) ||
+        (current.description_short ?? null) !== (record.description_short ?? null);
+
+      if (!changed) {
+        statements.push(
+          db
+            .prepare(
+              `UPDATE products SET last_seen_at = MAX(last_seen_at, ?), is_active = 1
+                WHERE id = ?`,
+            )
+            .bind(dateKey, current.id),
+        );
+      } else {
+        counters.updated += 1;
+
+        // Корректировка в тот же день (или бэкдейт): обновляем версию на месте,
+        // чтобы не создавать дубликат снимка для того же (sku, date).
+        if (dateKey <= current.valid_from) {
+          statements.push(
+            db
+              .prepare(PRODUCT_UPDATE_INPLACE_SQL)
+              .bind(
+                categoryId,
+                record.external_id,
+                record.name,
+                record.brand,
+                record.url,
+                record.weight_g,
+                record.image_url,
+                record.merchant_sku,
+                record.rating_q,
+                record.sourness,
+                record.saturation,
+                record.description_short,
+                dateKey,
+                current.id,
+              ),
+          );
+        } else {
+          // SCD-2: закрываем старую версию и открываем новую.
+          statements.push(
+            db
+              .prepare(
+                `UPDATE products SET valid_to = ?, is_current = 0, updated_at = datetime('now')
+                  WHERE id = ?`,
+              )
+              .bind(dateKey, current.id),
+          );
+          // Снимок того же дня должен остаться один на логический SKU.
+          statements.push(
+            db
+              .prepare("DELETE FROM daily_snapshots WHERE product_id = ? AND date = ?")
+              .bind(current.id, dateKey),
+          );
+          statements.push(
+            db
+              .prepare(PRODUCT_INSERT_SQL)
+              .bind(
+                shopId,
+                categoryId,
+                record.sku,
+                record.external_id,
+                record.name,
+                record.brand,
+                record.url,
+                record.weight_g,
+                record.image_url,
+                record.merchant_sku,
+                record.rating_q,
+                record.sourness,
+                record.saturation,
+                record.description_short,
+                dateKey,
+                current.first_seen_at,
+                dateKey,
+              ),
+          );
+        }
+      }
     }
 
-    const changed =
-      current.category_id !== categoryId ||
-      current.external_id !== record.external_id ||
-      current.name !== record.name ||
-      current.brand !== record.brand ||
-      current.url !== record.url ||
-      (current.weight_g ?? null) !== (record.weight_g ?? null);
-
-    if (!changed) {
-      statements.push(
-        db
-          .prepare(
-            `UPDATE products SET last_seen_at = MAX(last_seen_at, ?), is_active = 1
-              WHERE id = ?`,
-          )
-          .bind(dateKey, current.id),
-      );
-      continue;
-    }
-
-    counters.updated += 1;
-
-    // Корректировка в тот же день (или бэкдейт): обновляем версию на месте,
-    // чтобы не создавать дубликат снимка для того же (sku, date).
-    if (dateKey <= current.valid_from) {
-      statements.push(
-        db
-          .prepare(
-            `UPDATE products
-                SET category_id = ?, external_id = ?, name = ?, brand = ?, url = ?,
-                    weight_g = ?, last_seen_at = MAX(last_seen_at, ?), is_active = 1,
-                    updated_at = datetime('now')
-              WHERE id = ?`,
-          )
-          .bind(
-            categoryId,
-            record.external_id,
-            record.name,
-            record.brand,
-            record.url,
-            record.weight_g,
-            dateKey,
-            current.id,
-          ),
-      );
-      continue;
-    }
-
-    // SCD-2: закрываем старую версию и открываем новую.
+    // Теги и снимки — в тот же batch; product_id через скалярный подзапрос.
     statements.push(
       db
-        .prepare(
-          `UPDATE products SET valid_to = ?, is_current = 0, updated_at = datetime('now')
-            WHERE id = ?`,
-        )
-        .bind(dateKey, current.id),
-    );
-    // Снимок того же дня должен остаться один на логический SKU.
-    statements.push(
-      db
-        .prepare("DELETE FROM daily_snapshots WHERE product_id = ? AND date = ?")
-        .bind(current.id, dateKey),
-    );
-    statements.push(
-      db
-        .prepare(
-          `INSERT INTO products
-             (shop_id, category_id, sku, external_id, name, brand, url, weight_g,
-              valid_from, is_current, first_seen_at, last_seen_at, is_active)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1)`,
-        )
-        .bind(
-          shopId,
-          categoryId,
-          record.sku,
-          record.external_id,
-          record.name,
-          record.brand,
-          record.url,
-          record.weight_g,
-          dateKey,
-          current.first_seen_at,
-          dateKey,
-        ),
-    );
-  }
-
-  if (statements.length > 0) await db.batch(statements);
-
-  // 3. Актуальные id после вставок/версионирования
-  const idBySku = new Map<string, number>();
-  for (const skuChunk of chunk(group.map((record) => record.sku), SELECT_SKU_CHUNK)) {
-    const result = await db
-      .prepare(
-        `SELECT id, sku FROM products
-          WHERE shop_id = ? AND is_current = 1 AND sku IN (${placeholders(skuChunk.length)})`,
-      )
-      .bind(shopId, ...skuChunk)
-      .all<{ id: number; sku: string }>();
-    for (const row of result.results ?? []) idBySku.set(row.sku, row.id);
-  }
-
-  // 4. Теги и ежедневные снимки (идемпотентный upsert по product_id + date)
-  const finalStatements: D1Statement[] = [];
-  for (const record of group) {
-    const productId = idBySku.get(record.sku);
-    if (productId == null) {
-      throw new IngestError("product_missing", `Не найден product_id для ${record.sku}`, 500);
-    }
-
-    finalStatements.push(
-      db.prepare("DELETE FROM product_tags WHERE product_id = ?").bind(productId),
+        .prepare(`DELETE FROM product_tags WHERE product_id = ${CURRENT_ID_SQL}`)
+        .bind(shopId, record.sku),
     );
     for (const tag of new Set(record.tags)) {
-      finalStatements.push(
+      statements.push(
         db
           .prepare(
-            "INSERT OR IGNORE INTO product_tags (product_id, tag, tag_label) VALUES (?, ?, ?)",
+            `INSERT OR IGNORE INTO product_tags (product_id, tag, tag_label)
+             VALUES (${CURRENT_ID_SQL}, ?, ?)`,
           )
-          .bind(productId, tag, TAG_LABELS[tag] ?? tag),
+          .bind(shopId, record.sku, tag, TAG_LABELS[tag] ?? tag),
       );
     }
-    finalStatements.push(
+    statements.push(
       db
         .prepare(
           `INSERT INTO daily_snapshots
-             (product_id, date, price, old_price, stock, in_stock, rating, reviews_count)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             (product_id, date, price, old_price, stock, stock_level, in_stock,
+              rating, reviews_count)
+           VALUES (${CURRENT_ID_SQL}, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (product_id, date) DO UPDATE SET
              price = excluded.price,
              old_price = excluded.old_price,
              stock = excluded.stock,
+             stock_level = excluded.stock_level,
              in_stock = excluded.in_stock,
              rating = excluded.rating,
              reviews_count = excluded.reviews_count`,
         )
         .bind(
-          productId,
+          shopId,
+          record.sku,
           dateKey,
           record.price,
           record.old_price,
           record.stock,
+          record.stock_level,
           record.in_stock ? 1 : 0,
           record.rating,
           record.reviews_count,
@@ -414,5 +436,6 @@ async function ingestGroup(
     counters.snapshots += 1;
   }
 
-  if (finalStatements.length > 0) await db.batch(finalStatements);
+  // Аудит H5: одна атомарная транзакция на группу
+  await db.batch(statements);
 }
