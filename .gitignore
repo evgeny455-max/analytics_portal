@@ -1,0 +1,19 @@
+node_modules/
+.pnpm-store/
+dist/
+out/
+*.log
+
+# Next.js / Cloudflare build artifacts
+.next/
+.vercel/
+.open-next/
+
+# Wrangler / local D1 state
+.wrangler/
+.dev.vars
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/

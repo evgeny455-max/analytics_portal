@@ -1,0 +1,14 @@
+# Конфиг Pages-проекта (Next.js через @cloudflare/next-on-pages).
+# Локально database_id — заглушка; на этапе 3 подставить ID из `wrangler d1 create`.
+# Миграции лежат в packages/db/migrations (единый источник схемы).
+
+name = "analytics-portal-web"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+pages_build_output_dir = ".vercel/output/static"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "analytics-db"
+database_id = "4c3a1c94-3606-4c62-b367-9e71a7c20b80"
+migrations_dir = "../../packages/db/migrations"

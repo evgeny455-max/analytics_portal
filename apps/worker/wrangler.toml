@@ -1,0 +1,21 @@
+# Cron-воркер: freshness, diff-stock и rollup.
+# database_id — заглушка для локальной разработки; в проде подставить
+# тот же ID, что и в apps/web/wrangler.toml (см. docs/deploy.md).
+
+name = "analytics-portal-worker"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "analytics-db"
+database_id = "4c3a1c94-3606-4c62-b367-9e71a7c20b80"
+
+[triggers]
+crons = [
+  "0 1 * * *",   # ежедневно 04:00 MSK: freshness + diff-stock + rollup day/month
+  "0 2 * * SUN"  # воскресенье 05:00 MSK: rollup quarter/year
+]
+
+[observability]
+enabled = true

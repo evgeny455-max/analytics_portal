@@ -1,0 +1,476 @@
+import { periodBounds, periodKey, type PeriodType } from "@analytics/shared";
+import type { SqlExecutor, SqlParam } from "./executor";
+
+export type ScopeType = "shop" | "category" | "brand";
+export type AggregatedPeriodType = PeriodType;
+
+interface MetricRow {
+  scopeType: ScopeType;
+  scopeRef: string;
+  productCount: number;
+  avgPrice: number | null;
+  minPrice: number | null;
+  maxPrice: number | null;
+  priceStart: number | null;
+  priceEnd: number | null;
+  priceChangePct: number | null;
+  inStockPct: number | null;
+  discountSkuPct: number | null;
+  avgRating: number | null;
+  ratingStart: number | null;
+  ratingEnd: number | null;
+  ratingDelta: number | null;
+  reviewsTotal: number | null;
+  reviewsDelta: number | null;
+  salesEstimate: number | null;
+}
+
+const INSERT_SQL = `INSERT INTO aggregated_metrics (
+  scope_type, scope_ref, period_type, period_key,
+  product_count, avg_price, min_price, max_price,
+  price_start, price_end, price_change_pct,
+  in_stock_pct, discount_sku_pct,
+  avg_rating, rating_start, rating_end, rating_delta,
+  reviews_total, reviews_delta, sales_estimate
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
+function num(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function round2(value: number | null): number | null {
+  return value == null ? null : Math.round(value * 100) / 100;
+}
+
+function metricParams(row: MetricRow, periodType: AggregatedPeriodType, key: string): SqlParam[] {
+  return [
+    row.scopeType,
+    row.scopeRef,
+    periodType,
+    key,
+    row.productCount,
+    row.avgPrice,
+    row.minPrice,
+    row.maxPrice,
+    row.priceStart,
+    row.priceEnd,
+    row.priceChangePct,
+    row.inStockPct,
+    row.discountSkuPct,
+    row.avgRating,
+    row.ratingStart,
+    row.ratingEnd,
+    row.ratingDelta,
+    row.reviewsTotal,
+    row.reviewsDelta,
+    row.salesEstimate,
+  ];
+}
+
+async function replacePeriod(
+  executor: SqlExecutor,
+  periodType: AggregatedPeriodType,
+  key: string,
+  rows: MetricRow[],
+): Promise<number> {
+  await executor.run(
+    "DELETE FROM aggregated_metrics WHERE period_type = ? AND period_key = ?",
+    [periodType, key],
+  );
+  for (const row of rows) {
+    await executor.run(INSERT_SQL, metricParams(row, periodType, key));
+  }
+  return rows.length;
+}
+
+export function assertDateKey(value: string): void {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new Error(`Ожидается дата YYYY-MM-DD, получено: ${value}`);
+  }
+}
+
+export function enumerateDates(from: string, to: string): string[] {
+  assertDateKey(from);
+  assertDateKey(to);
+  if (from > to) throw new Error(`Диапазон задан наоборот: ${from} > ${to}`);
+
+  const dates: string[] = [];
+  const cursor = new Date(`${from}T00:00:00.000Z`);
+  const end = new Date(`${to}T00:00:00.000Z`);
+  while (cursor.getTime() <= end.getTime()) {
+    dates.push(cursor.toISOString().slice(0, 10));
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return dates;
+}
+
+export interface CoveredPeriods {
+  months: string[];
+  quarters: string[];
+  years: string[];
+}
+
+export function periodsCovered(from: string, to: string): CoveredPeriods {
+  const months = new Set<string>();
+  const quarters = new Set<string>();
+  const years = new Set<string>();
+  for (const date of enumerateDates(from, to)) {
+    months.add(periodKey("month", date));
+    quarters.add(periodKey("quarter", date));
+    years.add(periodKey("year", date));
+  }
+  return {
+    months: [...months].sort(),
+    quarters: [...quarters].sort(),
+    years: [...years].sort(),
+  };
+}
+
+interface DayScopeRow {
+  scope_type: string;
+  scope_ref: string;
+  product_count: number;
+  avg_price: number | null;
+  min_price: number | null;
+  max_price: number | null;
+  in_stock_pct: number | null;
+  discount_sku_pct: number | null;
+  avg_rating: number | null;
+  reviews_total: number | null;
+}
+
+async function fetchDayScope(
+  executor: SqlExecutor,
+  date: string,
+  scopeType: ScopeType,
+  scopeExpr: string,
+  groupExpr: string,
+): Promise<DayScopeRow[]> {
+  return executor.all<DayScopeRow>(
+    `SELECT
+       '${scopeType}' AS scope_type,
+       CAST(${scopeExpr} AS TEXT) AS scope_ref,
+       COUNT(DISTINCT ds.product_id) AS product_count,
+       AVG(ds.price) AS avg_price,
+       MIN(ds.price) AS min_price,
+       MAX(ds.price) AS max_price,
+       AVG(ds.in_stock) * 100.0 AS in_stock_pct,
+       AVG(CASE WHEN ds.old_price IS NOT NULL AND ds.old_price > ds.price THEN 1.0 ELSE 0.0 END) * 100.0 AS discount_sku_pct,
+       AVG(ds.rating) AS avg_rating,
+       COALESCE(SUM(ds.reviews_count), 0) AS reviews_total
+     FROM daily_snapshots ds
+     JOIN products p ON p.id = ds.product_id
+     WHERE ds.date = ?
+     GROUP BY ${groupExpr}`,
+    [date],
+  );
+}
+
+/**
+ * Уровень A: снимки за день → метрики дня по scope (shop/category/brand).
+ * Возвращает число записанных строк.
+ */
+export async function rollupDay(executor: SqlExecutor, date: string): Promise<number> {
+  assertDateKey(date);
+
+  const shopRows = await fetchDayScope(executor, date, "shop", "p.shop_id", "p.shop_id");
+  const categoryRows = await fetchDayScope(
+    executor,
+    date,
+    "category",
+    "p.category_id",
+    "p.category_id",
+  );
+  const brandRows = await fetchDayScope(executor, date, "brand", "p.brand", "p.brand");
+
+  const rows: MetricRow[] = [...shopRows, ...categoryRows, ...brandRows].map((row) => {
+    const avgPrice = num(row.avg_price);
+    const avgRating = num(row.avg_rating);
+    return {
+      scopeType: row.scope_type as ScopeType,
+      scopeRef: String(row.scope_ref),
+      productCount: Number(row.product_count ?? 0),
+      avgPrice,
+      minPrice: num(row.min_price),
+      maxPrice: num(row.max_price),
+      priceStart: avgPrice,
+      priceEnd: avgPrice,
+      priceChangePct: 0,
+      inStockPct: round2(num(row.in_stock_pct)),
+      discountSkuPct: round2(num(row.discount_sku_pct)),
+      avgRating,
+      ratingStart: avgRating,
+      ratingEnd: avgRating,
+      ratingDelta: 0,
+      reviewsTotal: num(row.reviews_total),
+      reviewsDelta: 0,
+      salesEstimate: 0,
+    };
+  });
+
+  return replacePeriod(executor, "day", date, rows);
+}
+
+interface DayPeriodRow {
+  scope_type: ScopeType;
+  scope_ref: string;
+  period_key: string;
+  product_count: number;
+  avg_price: number | null;
+  min_price: number | null;
+  max_price: number | null;
+  in_stock_pct: number | null;
+  discount_sku_pct: number | null;
+  avg_rating: number | null;
+  reviews_total: number | null;
+  sales_estimate: number | null;
+}
+
+function weightedAverage(
+  rows: DayPeriodRow[],
+  pick: (row: DayPeriodRow) => number | null,
+): number | null {
+  let sum = 0;
+  let weight = 0;
+  for (const row of rows) {
+    const value = pick(row);
+    const rowWeight = Number(row.product_count ?? 0);
+    if (value == null || !Number.isFinite(value) || rowWeight <= 0) continue;
+    sum += value * rowWeight;
+    weight += rowWeight;
+  }
+  return weight > 0 ? sum / weight : null;
+}
+
+function extremum(
+  rows: DayPeriodRow[],
+  pick: (row: DayPeriodRow) => number | null,
+  mode: "min" | "max",
+): number | null {
+  let result: number | null = null;
+  for (const row of rows) {
+    const value = pick(row);
+    if (value == null || !Number.isFinite(value)) continue;
+    result = result == null ? value : mode === "min" ? Math.min(result, value) : Math.max(result, value);
+  }
+  return result;
+}
+
+/** Уровень B: дневные сводки → метрики месяца/квартала/года. */
+function computePeriodMetrics(rows: DayPeriodRow[]): MetricRow {
+  const first = rows[0]!;
+  const last = rows[rows.length - 1]!;
+
+  const avgPrice = weightedAverage(rows, (row) => row.avg_price);
+  const priceStart = num(first.avg_price);
+  const priceEnd = num(last.avg_price);
+  const priceChangePct =
+    priceStart != null && priceEnd != null && priceStart !== 0
+      ? ((priceEnd - priceStart) / priceStart) * 100
+      : null;
+
+  const ratingStart = num(first.avg_rating);
+  const ratingEnd = num(last.avg_rating);
+  const ratingDelta =
+    ratingStart != null && ratingEnd != null ? ratingEnd - ratingStart : null;
+
+  const reviewsTotal = num(last.reviews_total);
+  const reviewsDelta =
+    num(first.reviews_total) != null && reviewsTotal != null
+      ? reviewsTotal - (first.reviews_total as number)
+      : null;
+
+  return {
+    scopeType: first.scope_type,
+    scopeRef: first.scope_ref,
+    productCount: Math.max(...rows.map((row) => Number(row.product_count ?? 0))),
+    avgPrice,
+    minPrice: extremum(rows, (row) => row.min_price, "min"),
+    maxPrice: extremum(rows, (row) => row.max_price, "max"),
+    priceStart,
+    priceEnd,
+    priceChangePct: round2(priceChangePct),
+    inStockPct: round2(weightedAverage(rows, (row) => row.in_stock_pct)),
+    discountSkuPct: round2(weightedAverage(rows, (row) => row.discount_sku_pct)),
+    avgRating: round2(weightedAverage(rows, (row) => row.avg_rating)),
+    ratingStart,
+    ratingEnd,
+    ratingDelta: round2(ratingDelta),
+    reviewsTotal,
+    reviewsDelta,
+    salesEstimate: rows.reduce((sum, row) => sum + (num(row.sales_estimate) ?? 0), 0),
+  };
+}
+
+export async function rollupPeriod(
+  executor: SqlExecutor,
+  periodType: Exclude<PeriodType, "day">,
+  key: string,
+): Promise<number> {
+  const bounds = periodBounds(periodType, key);
+
+  // Читаем только дневные сводки (не сырые снимки) — экономия чтений D1.
+  const dayRows = await executor.all<DayPeriodRow>(
+    `SELECT scope_type, scope_ref, period_key, product_count,
+            avg_price, min_price, max_price, in_stock_pct, discount_sku_pct,
+            avg_rating, reviews_total, sales_estimate
+       FROM aggregated_metrics
+      WHERE period_type = 'day' AND period_key BETWEEN ? AND ?
+      ORDER BY scope_type, scope_ref, period_key`,
+    [bounds.start, bounds.end],
+  );
+
+  const groups = new Map<string, DayPeriodRow[]>();
+  for (const row of dayRows) {
+    const groupKey = `${row.scope_type}|${row.scope_ref}`;
+    const bucket = groups.get(groupKey);
+    if (bucket) bucket.push(row);
+    else groups.set(groupKey, [row]);
+  }
+
+  const metrics = [...groups.values()].map(computePeriodMetrics);
+  return replacePeriod(executor, periodType, key, metrics);
+}
+
+export interface RollupRangeOptions {
+  includeDays?: boolean;
+  includeMonths?: boolean;
+  includeQuarters?: boolean;
+  includeYears?: boolean;
+}
+
+export interface RollupRangeResult {
+  dates: number;
+  dayRows: number;
+  monthRows: number;
+  quarterRows: number;
+  yearRows: number;
+}
+
+/** Backfill: дни из снимков, затем месяцы/кварталы/годы из дневных сводок. */
+export async function rollupRange(
+  executor: SqlExecutor,
+  from: string,
+  to: string,
+  options: RollupRangeOptions = {},
+): Promise<RollupRangeResult> {
+  const opts = {
+    includeDays: true,
+    includeMonths: true,
+    includeQuarters: true,
+    includeYears: true,
+    ...options,
+  };
+  const dates = enumerateDates(from, to);
+  const covered = periodsCovered(from, to);
+
+  let dayRows = 0;
+  if (opts.includeDays) {
+    for (const date of dates) dayRows += await rollupDay(executor, date);
+  }
+
+  let monthRows = 0;
+  if (opts.includeMonths) {
+    for (const key of covered.months) monthRows += await rollupPeriod(executor, "month", key);
+  }
+  let quarterRows = 0;
+  if (opts.includeQuarters) {
+    for (const key of covered.quarters) quarterRows += await rollupPeriod(executor, "quarter", key);
+  }
+  let yearRows = 0;
+  if (opts.includeYears) {
+    for (const key of covered.years) yearRows += await rollupPeriod(executor, "year", key);
+  }
+
+  return { dates: dates.length, dayRows, monthRows, quarterRows, yearRows };
+}
+
+/**
+ * Движения остатков для оценки продаж (на будущее, когда появится stock).
+ * Идемпотентно: пересчитывает движения за конкретную дату.
+ */
+export async function diffStock(executor: SqlExecutor, date: string): Promise<number> {
+  assertDateKey(date);
+  await executor.run("DELETE FROM stock_movements WHERE date = ?", [date]);
+  const result = await executor.run(
+    `INSERT INTO stock_movements (product_id, date, quantity)
+     SELECT curr.product_id, curr.date, curr.stock - prev.stock
+       FROM daily_snapshots curr
+       JOIN daily_snapshots prev
+         ON prev.product_id = curr.product_id
+        AND prev.date = date(curr.date, '-1 day')
+      WHERE curr.date = ?
+        AND curr.stock IS NOT NULL
+        AND prev.stock IS NOT NULL
+        AND curr.stock <> prev.stock`,
+    [date],
+  );
+  return result.changes ?? 0;
+}
+
+export interface FreshnessOptions {
+  shopSlug: string;
+  maxAgeHours: number;
+  now: Date;
+}
+
+export interface FreshnessResult {
+  stale: boolean;
+  ageHours: number | null;
+  logged: boolean;
+}
+
+/**
+ * Если успешного ingest не было дольше maxAgeHours, пишем failed-строку
+ * в ingest_runs, чтобы статус был виден в /api/health и мониторинге.
+ */
+export async function checkIngestFreshness(
+  executor: SqlExecutor,
+  options: FreshnessOptions,
+): Promise<FreshnessResult> {
+  const shops = await executor.all<{ id: number }>(
+    "SELECT id FROM shops WHERE slug = ?",
+    [options.shopSlug],
+  );
+  const shop = shops[0];
+  if (!shop) throw new Error(`Магазин не найден: ${options.shopSlug}`);
+
+  const latest = await executor.all<{ finished_at: string | null }>(
+    `SELECT finished_at FROM ingest_runs
+      WHERE shop_id = ? AND status = 'ok'
+      ORDER BY id DESC LIMIT 1`,
+    [shop.id],
+  );
+  const finishedAt = latest[0]?.finished_at ?? null;
+
+  const ageMs = finishedAt
+    ? options.now.getTime() - new Date(finishedAt).getTime()
+    : Number.POSITIVE_INFINITY;
+  const stale = finishedAt == null || ageMs > options.maxAgeHours * 3_600_000;
+
+  let logged = false;
+  if (stale) {
+    const message =
+      finishedAt == null
+        ? "Успешных ingest еще не было"
+        : `Нет успешного ingest ${Math.round(ageMs / 3_600_000)} ч (порог ${options.maxAgeHours} ч)`;
+    await executor.run(
+      `INSERT INTO ingest_runs
+         (shop_id, source, status, started_at, finished_at, products_seen, errors)
+       VALUES (?, 'freshness', 'failed', ?, ?, 0, ?)`,
+      [
+        shop.id,
+        options.now.toISOString(),
+        options.now.toISOString(),
+        JSON.stringify([{ message }]),
+      ],
+    );
+    logged = true;
+  }
+
+  return {
+    stale,
+    ageHours: Number.isFinite(ageMs) ? Math.round(ageMs / 3_600_000) : null,
+    logged,
+  };
+}

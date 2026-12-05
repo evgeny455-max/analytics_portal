@@ -1,0 +1,19 @@
+{
+  "name": "@analytics/parsers",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@analytics/shared": "workspace:*",
+    "cheerio": "^1.0.0",
+    "undici": "^7.0.0"
+  }
+}

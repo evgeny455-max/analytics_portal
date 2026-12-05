@@ -1,0 +1,11 @@
+# Секреты для локальной разработки. Скопируйте в .dev.vars и заполните.
+# В проде задаются через `wrangler secret put` (см. README этапа 2).
+
+# Bearer-токен для POST /api/ingest (случайная строка >= 32 символов)
+INGEST_TOKEN=
+
+# Ключ подписи HMAC-cookie анонимных сессий
+SESSION_SECRET=
+
+# Опционально: HTTP/SOCKS прокси для парсера (используется только в Node CLI, не в Workers)
+# PROXY_URL=http://user:pass@host:port

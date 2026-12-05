@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@analytics/shared": ["packages/shared/src/index.ts"],
+      "@analytics/db": ["packages/db/src/index.ts"],
+      "@analytics/parsers": ["packages/parsers/src/index.ts"]
+    }
+  },
+  "include": ["scripts/**/*.ts", "packages/**/*.ts"]
+}

@@ -1,0 +1,12 @@
+# Конфиг для операций со схемой D1 (миграции/ручные SQL).
+# Основной binding для Pages-приложения — apps/web/wrangler.toml.
+# database_id должен совпадать во всех трёх конфигах.
+
+name = "analytics-portal-db"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "analytics-db"
+database_id = "4c3a1c94-3606-4c62-b367-9e71a7c20b80"
+migrations_dir = "migrations"
