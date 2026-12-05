@@ -54,7 +54,7 @@ export default function HomePage() {
             <CardTitle className="text-2xl">Tasty Coffee</CardTitle>
           </CardHeader>
           <CardContent className="text-xs text-muted-foreground">
-            ~2855 карточек из sitemap, фасовки как отдельные SKU
+            ~2995 карточек из sitemap (coffee, tea, accessories, chocolate, giftbox)
           </CardContent>
         </Card>
       </section>
