@@ -2,8 +2,9 @@ name: Ingest shops
 
 on:
   schedule:
-    # 23:00 UTC = 02:00 MSK (ночной сбор всех магазинов)
-    - cron: "0 23 * * *"
+    # 00:10 UTC = 03:10 MSK — после сброса дневных квот D1 в 00:00 UTC
+    # (Free: 5M rows read/day; ингест до полуночи упирается в лимит)
+    - cron: "10 0 * * *"
   workflow_dispatch:
     inputs:
       shop:
