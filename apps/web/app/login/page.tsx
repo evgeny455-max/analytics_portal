@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { SESSION_COOKIE, safeNextPath, verifySessionToken } from "@/lib/session";
+import { SESSION_COOKIE, safeNextPath, sessionKeyTag, verifySessionToken } from "@/lib/session";
 import { loginAction } from "./actions";
 
 export const dynamic = "force-dynamic";
@@ -24,7 +24,8 @@ export default async function LoginPage({ searchParams }: LoginPageProps) {
   const next = safeNextPath(params.next);
   const secret = process.env.SESSION_SECRET;
   const token = (await cookies()).get(SESSION_COOKIE)?.value;
-  if (await verifySessionToken(token, secret)) redirect(next);
+  const keyTag = await sessionKeyTag(process.env.ADMIN_PASSWORD);
+  if (await verifySessionToken(token, secret, keyTag)) redirect(next);
 
   const error = params.error ? (ERROR_MESSAGES[params.error] ?? "Не удалось войти.") : null;
 

@@ -12,9 +12,12 @@ database_name = "analytics-db"
 database_id = "4c3a1c94-3606-4c62-b367-9e71a7c20b80"
 
 [triggers]
+# Сознательно позже финиша ингеста GitHub Actions (23:00 UTC + 1–3 ч):
+# daily пересчитывает окно из последних 3 дней, так что чанки, приехавшие
+# после полуночи, не портят витрину навсегда.
 crons = [
-  "0 1 * * *",   # ежедневно 04:00 MSK: freshness + diff-stock + rollup day/month
-  "0 2 * * SUN"  # воскресенье 05:00 MSK: rollup quarter/year
+  "30 3 * * *",  # ежедневно 06:30 MSK: freshness всех магазинов + diff-stock + rollup день (окно 3 дн.)/месяц
+  "0 4 * * SUN"  # воскресенье 07:00 MSK: rollup quarter/year
 ]
 
 [observability]

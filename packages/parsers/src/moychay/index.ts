@@ -1,4 +1,5 @@
 import type { HtmlFetcher, ShopParser } from "../core/types";
+import { loadRobotsRules, robotsAllowsUrl, type RobotsRules } from "../core/robots";
 import { MOYCHAY_ID, moychayBaseUrl } from "./constants";
 import {
   getArray,
@@ -53,6 +54,11 @@ function productUrlsFromHomeProps(html: string, baseUrl: string): string[] {
   return urls;
 }
 
+/** Ссылка разрешена robots.txt (правила группы User-agent: *). */
+function allowed(target: URL, robots: RobotsRules): boolean {
+  return robotsAllowsUrl(target, robots);
+}
+
 export class MoychayParser implements ShopParser {
   readonly id = MOYCHAY_ID;
   readonly baseUrl: string;
@@ -67,10 +73,19 @@ export class MoychayParser implements ShopParser {
   /**
    * Discovery: sitemap сломан, поэтому идём по дереву site_info.categories.
    * Верхнеуровневые категории запрашиваются с ?per=100, затем листаются
-   * страницы через catalog.paging.next. Используется браузерный UA
-   * (Scrapy запрещён robots.txt, но обычный браузерный обход разрешён).
+   * страницы через catalog.paging.next.
+   *
+   * robots.txt Мойчая (проверено 2026-12-07): блокирует Scrapy и
+   * path-пагинацию вида /catalog/<category>/page_N, а также явно
+   * запрещает ~700 конкретных карточек (посуда/сувениры/special-tea-club)
+   * и разделы special-projects / promo-10 / archive / max_amount. Запросная
+   * пагинация `?page=N&per=100` правилами не запрещена, поэтому ходим ею;
+   * все листинги и карточки дополнительно прогоняются через
+   * robotsAllowsUrl — запрещённые URL не запрашиваются вовсе.
+   * См. docs/parsers/moychay.md.
    */
   async discover(): Promise<string[]> {
+    const robots = await loadRobotsRules(this.fetcher, this.baseUrl);
     const home = await this.fetcher.get(`${this.baseUrl}/`);
     const page = parseInertiaPage(home.html);
     if (!page) throw new Error("Мойчай: не найден Inertia data-page на главной");
@@ -84,9 +99,25 @@ export class MoychayParser implements ShopParser {
       if (url && url.startsWith("/catalog/")) categoryUrls.push(url);
     }
 
-    const urls = new Set<string>(productUrlsFromHomeProps(home.html, this.baseUrl));
+    const urls = new Set<string>(
+      productUrlsFromHomeProps(home.html, this.baseUrl).filter((url) => {
+        try {
+          return allowed(new URL(url), robots);
+        } catch {
+          return false;
+        }
+      }),
+    );
 
     for (const categoryUrl of [...new Set(categoryUrls)]) {
+      let categoryAllowed = false;
+      try {
+        categoryAllowed = allowed(new URL(categoryUrl, this.baseUrl), robots);
+      } catch {
+        categoryAllowed = false;
+      }
+      if (!categoryAllowed) continue;
+
       let pageNumber: number | null = 1;
       let guard = 0;
       while (pageNumber != null && guard < 30) {
@@ -94,13 +125,24 @@ export class MoychayParser implements ShopParser {
         const query = new URLSearchParams({ per: "100" });
         if (pageNumber > 1) query.set("page", String(pageNumber));
         const target = `${this.baseUrl}${categoryUrl}?${query.toString()}`;
+        try {
+          if (!allowed(new URL(target), robots)) break;
+        } catch {
+          break;
+        }
         let response;
         try {
           response = await this.fetcher.get(target);
         } catch {
           break;
         }
-        for (const url of productUrlsFromInertia(response.html, this.baseUrl)) urls.add(url);
+        for (const url of productUrlsFromInertia(response.html, this.baseUrl)) {
+          try {
+            if (allowed(new URL(url), robots)) urls.add(url);
+          } catch {
+            // битая ссылка из листинга — пропускаем
+          }
+        }
         const parsed = parseInertiaPage(response.html);
         const catalog = getRecord(parsed?.props, "catalog");
         const paging = getRecord(catalog, "paging");

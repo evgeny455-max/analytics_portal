@@ -58,6 +58,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Stagger start
+        # Разносим старты магазинов (до 5 минут): меньше одновременных
+        # больших батчей в один D1 и локов на уровне записи SQLite.
+        run: sleep $((RANDOM % 300))
+
       - name: Ingest ${{ matrix.shop }}
         env:
           INGEST_URL: ${{ secrets.INGEST_URL }}
@@ -77,9 +82,11 @@ jobs:
           if [ -n "${LIMIT_INPUT}" ]; then
             echo "Тестовый прогон: shop=${SHOP}, limit=${LIMIT_INPUT} (без делистинга)"
             pnpm ingest --shop "${SHOP}" --endpoint "${INGEST_URL}" --token "${INGEST_TOKEN}" \
-              --chunk-size 250 --limit "${LIMIT_INPUT}"
+              --chunk-size 150 --limit "${LIMIT_INPUT}"
           else
             echo "Полный прогон: shop=${SHOP} (full-run, разрешает делистинг)"
+            # 150 SKU/чанк: меньше пиковое CPU на запрос (Free: 10 мс)
+            # и компактнее атомарные батчи D1.
             pnpm ingest --shop "${SHOP}" --endpoint "${INGEST_URL}" --token "${INGEST_TOKEN}" \
-              --chunk-size 250 --all
+              --chunk-size 150 --all
           fi

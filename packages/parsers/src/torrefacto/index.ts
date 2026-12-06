@@ -1,5 +1,6 @@
 import * as cheerio from "cheerio";
 import type { HtmlFetcher, ShopParser } from "../core/types";
+import { loadRobotsRules, robotsAllowsUrl } from "../core/robots";
 import {
   TORREFACTO_CATEGORY_ROOTS,
   TORREFACTO_CATEGORY_ROOT_SET,
@@ -52,11 +53,21 @@ export class TorrefactoParser implements ShopParser {
 
   /**
    * Discovery: главная + каталожные корни → 3-сегментные URL карточек.
-   * Подкатегории и filter-страницы отбрасываются.
+   * Подкатегории и filter-страницы отбрасываются. Все листинги и карточки
+   * дополнительно фильтруются по robots.txt (группа User-agent: *).
    */
   async discover(): Promise<string[]> {
+    const robots = await loadRobotsRules(this.fetcher, this.baseUrl);
     const home = await this.fetcher.get(`${this.baseUrl}/`);
-    const urls = new Set<string>(catalogProductUrls(home.html, this.baseUrl));
+    const urls = new Set<string>(
+      catalogProductUrls(home.html, this.baseUrl).filter((url) => {
+        try {
+          return robotsAllowsUrl(new URL(url), robots);
+        } catch {
+          return false;
+        }
+      }),
+    );
 
     const $ = cheerio.load(home.html);
     const roots = new Set<string>(TORREFACTO_CATEGORY_ROOTS);
@@ -79,8 +90,15 @@ export class TorrefactoParser implements ShopParser {
 
     for (const root of roots) {
       try {
+        if (!robotsAllowsUrl(new URL(root, this.baseUrl), robots)) continue;
         const response = await this.fetcher.get(`${this.baseUrl}${root}`);
-        for (const url of catalogProductUrls(response.html, this.baseUrl)) urls.add(url);
+        for (const url of catalogProductUrls(response.html, this.baseUrl)) {
+          try {
+            if (robotsAllowsUrl(new URL(url), robots)) urls.add(url);
+          } catch {
+            // битая ссылка — пропускаем
+          }
+        }
       } catch {
         // Один недоступный раздел не должен ломать весь discovery.
       }

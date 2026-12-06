@@ -3,13 +3,10 @@ import { notFound } from "next/navigation";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { ProductHistoryChart } from "@/components/charts/product-history-chart";
-import {
-  formatDate,
-  formatMoney,
-  formatNumber,
-  formatPercent,
-} from "@/lib/format";
+import { formatDate, formatMoney, formatNumber, formatPercent } from "@/lib/format";
+import { requireSession } from "@/lib/require-session";
 import { getProductDetail } from "@/lib/queries/products";
+import { listShops } from "@/lib/queries/shared";
 
 export const dynamic = "force-dynamic";
 
@@ -19,10 +16,17 @@ interface ProductPageProps {
 }
 
 export default async function ProductPage({ params, searchParams }: ProductPageProps) {
+  // Защита в глубину: сессию проверяет и middleware, и сама страница.
+  await requireSession();
+
   const { sku } = await params;
   const search = await searchParams;
   const shop = Array.isArray(search.shop) ? search.shop[0] : search.shop;
-  const shopSlug = shop || "tastycoffee";
+  // Без параметра — первый активный магазин (раньше был захардкожен
+  // tastycoffee, что ломало прямые ссылки после добавления магазинов).
+  const shopSlug = shop || (await listShops())[0]?.slug;
+  if (!shopSlug) notFound();
+
   const detail = await getProductDetail(shopSlug, sku);
   if (!detail) notFound();
 

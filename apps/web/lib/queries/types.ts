@@ -73,6 +73,7 @@ export interface MetricRow {
   price_change_pct: number | null;
   in_stock_pct: number | null;
   discount_sku_pct: number | null;
+  discount_depth_pct: number | null;
   avg_rating: number | null;
   rating_start: number | null;
   rating_end: number | null;

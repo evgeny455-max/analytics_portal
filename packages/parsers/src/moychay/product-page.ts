@@ -78,7 +78,13 @@ export function parseMoychayProductPage(
   const name = getString(product, "name");
   if (!name) throw new MoychayParseError("Не найдено название товара");
   const productUrl = absoluteUrl(baseUrl, getString(product, "url") ?? pageUrl) ?? pageUrl;
-  const externalId = new URL(productUrl).pathname.split("/").filter(Boolean).pop() ?? "";
+  let productPathname: string;
+  try {
+    productPathname = new URL(productUrl).pathname;
+  } catch {
+    throw new MoychayParseError(`Некорректный URL карточки: ${productUrl}`);
+  }
+  const externalId = productPathname.split("/").filter(Boolean).pop() ?? "";
   if (!externalId) throw new MoychayParseError(`Не удалось определить slug: ${productUrl}`);
 
   const measurementUnit = getString(product, "measurement_unit") ?? "кг";

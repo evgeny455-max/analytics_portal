@@ -10,6 +10,13 @@ registerParser("moychay", (fetcher) => new MoychayParser(fetcher));
 export { PoliteFetcher, HttpError } from "./core/polite-fetch";
 export { createParser, listParserIds, registerParser } from "./core/registry";
 export { ParseProductError } from "./core/errors";
+export {
+  EMPTY_ROBOTS_RULES,
+  loadRobotsRules,
+  parseRobotsRules,
+  robotsAllowsUrl,
+  type RobotsRules,
+} from "./core/robots";
 export { TastyCoffeeParser } from "./tastycoffee";
 export { TorrefactoParser } from "./torrefacto";
 export { TorrefactoParseError } from "./torrefacto/product-page";

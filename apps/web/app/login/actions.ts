@@ -7,6 +7,7 @@ import {
   SESSION_TTL_SECONDS,
   createSessionToken,
   safeNextPath,
+  sessionKeyTag,
   verifyAdminPassword,
 } from "@/lib/session";
 
@@ -24,7 +25,7 @@ export async function loginAction(formData: FormData): Promise<void> {
     redirect(`/login?error=invalid&next=${encodeURIComponent(next)}`);
   }
 
-  const token = await createSessionToken(secret);
+  const token = await createSessionToken(secret, await sessionKeyTag(expected));
   const host = (await headers()).get("host") ?? "";
   const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host);
 

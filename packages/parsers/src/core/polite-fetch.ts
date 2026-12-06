@@ -106,7 +106,7 @@ export class PoliteFetcher implements HtmlFetcher {
           );
         }
 
-        // Аудит M4: потоковое чтение с капом 5 МБ
+        // Аудит M4: потоковое чтение с капом MAX_RESPONSE_BYTES (10 МБ)
         let html: string;
         const body = response.body;
         if (body) {

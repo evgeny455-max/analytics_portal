@@ -14,6 +14,21 @@ export type AggregatedPeriodType = PeriodType;
 export type StockFilter = "all" | "in_stock" | "out_of_stock";
 export const STOCK_FILTERS: readonly StockFilter[] = ["all", "in_stock", "out_of_stock"];
 
+/**
+ * Минимальная фасовка для средневзвешенной цены за 1 кг: пробники (8–25 г)
+ * с высокой удельной ценой искажали невзвешенное среднее (аудит 2.3).
+ * Штучные товары (weight_g IS NULL) в метрике не участвуют.
+ */
+const AVG_PER_KG_MIN_WEIGHT_G = 50;
+
+/**
+ * На сколько дней назад допустим последний снимок при расчёте движения
+ * остатков. Сравнение строго «со вчера» теряло расход, если парсер
+ * пропускал карточку на день; дальше N дней атрибуция сомнительна —
+ * там могли быть циклы пополнения (аудит 1.6).
+ */
+export const DIFF_STOCK_MAX_GAP_DAYS = 3;
+
 interface MetricRow {
   scopeType: ScopeType;
   scopeRef: string;
@@ -21,6 +36,7 @@ interface MetricRow {
   productCount: number;
   avgPrice: number | null;
   avgPricePerKg: number | null;
+  discountDepthPct: number | null;
   minPrice: number | null;
   maxPrice: number | null;
   priceStart: number | null;
@@ -40,12 +56,13 @@ interface MetricRow {
 
 const INSERT_SQL = `INSERT INTO aggregated_metrics (
   scope_type, scope_ref, stock_filter, period_type, period_key,
-  product_count, avg_price, avg_price_per_kg, min_price, max_price,
+  product_count, avg_price, avg_price_per_kg, discount_depth_pct,
+  min_price, max_price,
   price_start, price_end, price_change_pct,
   in_stock_pct, discount_sku_pct,
   avg_rating, rating_start, rating_end, rating_delta,
   reviews_total, reviews_delta, sales_estimate, sales_gmv_estimate
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
 function num(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -65,6 +82,7 @@ function metricParams(row: MetricRow, periodType: AggregatedPeriodType, key: str
     row.productCount,
     row.avgPrice,
     row.avgPricePerKg,
+    row.discountDepthPct,
     row.minPrice,
     row.maxPrice,
     row.priceStart,
@@ -152,6 +170,7 @@ interface DayScopeRow {
   product_count: number;
   avg_price: number | null;
   avg_price_per_kg: number | null;
+  discount_depth_pct: number | null;
   min_price: number | null;
   max_price: number | null;
   in_stock_pct: number | null;
@@ -171,16 +190,36 @@ async function fetchDayScope(
   // а не один UNION ALL из 7 веток. Срезы region/caffeine/roast/processing
   // строятся из JSON характеристик products.attributes (миграции 0003–0004),
   // только кофе.
-  const stockCondition =
+  //
+  // Аудит точности пулов наличия: базис base_raw НЕ фильтруется по наличию.
+  // Пул на уровне фасовки — pool, а карточка (external_id) относится к пулу
+  // по принципу «есть живая фасовка» (cards.card_in_stock). Раньше
+  // reviews_total считался по фасовкам, попавшим в пул, и смена наличия
+  // уносила все отзывы карточки из пула in_stock при первом же
+  // out_of_stock — reviews_delta показывал ложные −N/+N.
+  const poolCondition =
     stockFilter === "in_stock"
-      ? " AND ds.in_stock = 1"
+      ? " AND b2.in_stock = 1"
       : stockFilter === "out_of_stock"
-        ? " AND ds.in_stock = 0"
+        ? " AND b2.in_stock = 0"
         : "";
+  const cardCondition =
+    stockFilter === "in_stock"
+      ? " AND r.card_in_stock = 1"
+      : stockFilter === "out_of_stock"
+        ? " AND r.card_in_stock = 0"
+        : "";
+
+  // Аудит 2.3: цена за 1 кг — средневзвешенная по массе фасовок
+  // (SUM(price)/SUM(weight_g)); пробники легче AVG_PER_KG_MIN_WEIGHT_G
+  // исключены — их высокая удельная цена тянула среднюю вверх.
   const aggregates = `
        COUNT(DISTINCT b.product_id) AS product_count,
        AVG(b.price) AS avg_price,
-       AVG(CASE WHEN b.weight_g > 0 THEN b.price * 1000.0 / b.weight_g END) AS avg_price_per_kg,
+       SUM(CASE WHEN b.weight_g >= ${AVG_PER_KG_MIN_WEIGHT_G} THEN b.price END) * 1000.0
+         / NULLIF(SUM(CASE WHEN b.weight_g >= ${AVG_PER_KG_MIN_WEIGHT_G} THEN b.weight_g END), 0) AS avg_price_per_kg,
+       AVG(CASE WHEN b.old_price IS NOT NULL AND b.old_price > b.price
+                THEN (b.old_price - b.price) * 100.0 / b.old_price END) AS discount_depth_pct,
        MIN(b.price) AS min_price,
        MAX(b.price) AS max_price,
        AVG(b.in_stock) * 100.0 AS in_stock_pct,
@@ -189,10 +228,13 @@ async function fetchDayScope(
        COALESCE(SUM(b.sold_qty), 0) AS sales_estimate,
        COALESCE(SUM(b.sold_gmv), 0) AS sales_gmv_estimate`;
 
+  // reviews_total — по уникальным карточкам (MAX по фасовкам) с её
+  // стабильной принадлежностью к пулу: сумма пулов in_stock + out_of_stock
+  // теперь сходится с пулом all.
   const reviewsTotal = (condition: string): string =>
     `(SELECT COALESCE(SUM(r.reviews_count), 0)
-        FROM reviews r
-       WHERE ${condition}) AS reviews_total`;
+        FROM cards r
+       WHERE ${condition}${cardCondition}) AS reviews_total`;
 
   const roastRaw = `lower(json_extract(p.attributes, '$."Степень обжарки"'))`;
   const processingRaw = `json_extract(p.attributes, '$."Способ обработки"')`;
@@ -218,6 +260,33 @@ async function fetchDayScope(
            END
          )
        END`;
+
+  // Аудит 2.2: GMV расхода считается по средней удельной цене ФАСОВОК
+  // карточки (AVG по всем текущим фасовкам с весом за этот день), а не по
+  // цене «представителя» MIN(id) — раньше фасовка-пробник в роли
+  // представителя завышала оценку в 1.5–3 раза.
+  const soldGmv = `COALESCE((
+           SELECT SUM(
+             -sm.quantity *
+             CASE
+               WHEN p.weight_g > 0 THEN COALESCE((
+                 SELECT AVG(s3.price * 1000.0 / p3.weight_g)
+                   FROM daily_snapshots s3
+                   JOIN products p3 ON p3.id = s3.product_id
+                  WHERE p3.shop_id = p.shop_id
+                    AND p3.external_id = p.external_id
+                    AND p3.is_current = 1
+                    AND p3.weight_g > 0
+                    AND s3.date = ds.date
+               ), ds.price * 1.0 / p.weight_g)
+               ELSE ds.price
+             END
+           )
+             FROM stock_movements sm
+            WHERE sm.product_id = p.id
+              AND sm.date = ds.date
+              AND sm.quantity < 0
+         ), 0) AS sold_gmv`;
 
   const baseCte = `WITH base_raw AS (
        SELECT
@@ -260,26 +329,14 @@ async function fetchDayScope(
               AND sm.date = ds.date
               AND sm.quantity < 0
          ), 0) AS sold_qty,
-         COALESCE((
-           SELECT SUM(
-             -sm.quantity *
-             CASE
-               WHEN p.weight_g > 0 THEN ds.price * 1.0 / p.weight_g
-               ELSE ds.price
-             END
-           )
-             FROM stock_movements sm
-            WHERE sm.product_id = p.id
-              AND sm.date = ds.date
-              AND sm.quantity < 0
-         ), 0) AS sold_gmv,
+         ${soldGmv},
          EXISTS (
            SELECT 1 FROM product_tags t
             WHERE t.product_id = p.id AND t.tag = 'decaf'
          ) AS is_decaf
        FROM daily_snapshots ds
        JOIN products p ON p.id = ds.product_id
-       WHERE ds.date = ?${stockCondition}
+       WHERE ds.date = ?
      ),
      base AS (
        SELECT base_raw.*,
@@ -291,43 +348,46 @@ async function fetchDayScope(
          END AS caffeine_bucket
        FROM base_raw
      ),
-     reviews AS (
+     cards AS (
        SELECT
          shop_id, external_id, category_id, brand, region_norm,
          caffeine_bucket, roast_norm, processing_norm,
-         MAX(reviews_count) AS reviews_count
+         MAX(reviews_count) AS reviews_count,
+         MAX(in_stock) AS card_in_stock
        FROM base
        GROUP BY
          shop_id, external_id, category_id, brand, region_norm,
          caffeine_bucket, roast_norm, processing_norm
+     ),
+     pool AS (
+       SELECT b2.* FROM base b2 WHERE 1 = 1${poolCondition}
      )`;
 
   // Запрос 1 (5 terms): shop, category, brand, region, caffeine.
-  // reviews_total — по уникальным external_id (MAX по фасовкам), а не SUM.
   const core = await executor.all<DayScopeRow>(
     `${baseCte}
      SELECT 'shop' AS scope_type, CAST(b.shop_id AS TEXT) AS scope_ref,${aggregates},
        ${reviewsTotal("r.shop_id = b.shop_id")}
-       FROM base b GROUP BY b.shop_id
+       FROM pool b GROUP BY b.shop_id
      UNION ALL
      SELECT 'category', CAST(b.category_id AS TEXT),${aggregates},
        ${reviewsTotal("r.category_id = b.category_id")}
-       FROM base b GROUP BY b.category_id
+       FROM pool b GROUP BY b.category_id
      UNION ALL
      SELECT 'brand', b.brand,${aggregates},
        ${reviewsTotal("r.brand = b.brand")}
-       FROM base b WHERE b.brand IS NOT NULL GROUP BY b.brand
+       FROM pool b WHERE b.brand IS NOT NULL GROUP BY b.brand
      UNION ALL
      SELECT 'region', b.region_norm,${aggregates},
        ${reviewsTotal("r.region_norm = b.region_norm")}
-       FROM base b
+       FROM pool b
        JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
       WHERE b.region_norm IS NOT NULL AND b.region_norm <> ''
       GROUP BY b.region_norm
      UNION ALL
      SELECT 'caffeine', b.caffeine_bucket,${aggregates},
        ${reviewsTotal("r.caffeine_bucket = b.caffeine_bucket")}
-       FROM base b
+       FROM pool b
        JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
       WHERE b.caffeine_bucket IS NOT NULL
       GROUP BY b.caffeine_bucket`,
@@ -339,14 +399,14 @@ async function fetchDayScope(
     `${baseCte}
      SELECT 'roast' AS scope_type, b.roast_norm AS scope_ref,${aggregates},
        ${reviewsTotal("r.roast_norm = b.roast_norm")}
-       FROM base b
+       FROM pool b
        JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
       WHERE b.roast_norm IS NOT NULL
       GROUP BY b.roast_norm
      UNION ALL
      SELECT 'processing' AS scope_type, b.processing_norm AS scope_ref,${aggregates},
        ${reviewsTotal("r.processing_norm = b.processing_norm")}
-       FROM base b
+       FROM pool b
        JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
       WHERE b.processing_norm IS NOT NULL AND b.processing_norm <> ''
       GROUP BY b.processing_norm`,
@@ -357,9 +417,9 @@ async function fetchDayScope(
 }
 
 /**
- * Уровень A: снимки за день → метрики дня по scope (shop/category/brand)
- * отдельно для пулов all / in_stock / out_of_stock.
- * Возвращает число записанных строк.
+ * Уровень A: снимки за день → метрики дня по scope (shop/category/brand/
+ * region/caffeine/roast/processing) отдельно для пулов all / in_stock /
+ * out_of_stock. Возвращает число записанных строк.
  */
 export async function rollupDay(executor: SqlExecutor, date: string): Promise<number> {
   assertDateKey(date);
@@ -381,6 +441,7 @@ export async function rollupDay(executor: SqlExecutor, date: string): Promise<nu
           productCount: Number(row.product_count ?? 0),
           avgPrice,
           avgPricePerKg: round2(num(row.avg_price_per_kg)),
+          discountDepthPct: round2(num(row.discount_depth_pct)),
           minPrice: num(row.min_price),
           maxPrice: num(row.max_price),
           priceStart: avgPrice,
@@ -412,6 +473,7 @@ interface DayPeriodRow {
   product_count: number;
   avg_price: number | null;
   avg_price_per_kg: number | null;
+  discount_depth_pct: number | null;
   min_price: number | null;
   max_price: number | null;
   in_stock_pct: number | null;
@@ -483,6 +545,7 @@ function computePeriodMetrics(rows: DayPeriodRow[]): MetricRow {
     productCount: Math.max(...rows.map((row) => Number(row.product_count ?? 0))),
     avgPrice,
     avgPricePerKg: round2(weightedAverage(rows, (row) => row.avg_price_per_kg)),
+    discountDepthPct: round2(weightedAverage(rows, (row) => row.discount_depth_pct)),
     minPrice: extremum(rows, (row) => row.min_price, "min"),
     maxPrice: extremum(rows, (row) => row.max_price, "max"),
     priceStart,
@@ -511,7 +574,8 @@ export async function rollupPeriod(
   // Читаем только дневные сводки (не сырые снимки) — экономия чтений D1.
   const dayRows = await executor.all<DayPeriodRow>(
     `SELECT scope_type, scope_ref, stock_filter, period_key, product_count,
-            avg_price, avg_price_per_kg, min_price, max_price, in_stock_pct, discount_sku_pct,
+            avg_price, avg_price_per_kg, discount_depth_pct, min_price, max_price,
+            in_stock_pct, discount_sku_pct,
             avg_rating, reviews_total, sales_estimate, sales_gmv_estimate
        FROM aggregated_metrics
       WHERE period_type = 'day' AND period_key BETWEEN ? AND ?
@@ -591,6 +655,16 @@ export async function rollupRange(
  * У фасовок одного external_id (Мойчай) stock — общий остаток карточки,
  * поэтому движение пишем только на representative SKU (MIN id), иначе
  * один и тот же расход посчитался бы по каждой фасовке.
+ *
+ * Аудит 1.6: сравниваем не строго со вчерашним снимком, а с последним
+ * доступным не старше DIFF_STOCK_MAX_GAP_DAYS дней — если парсер
+ * пропустил карточку на день, расход не теряется. Положительная дельта
+ * (пополнение склада) записывается, но в продажи не попадает
+ * (фильтр quantity < 0 на уровне rollup).
+ *
+ * Аудит 2.2: только магазины с shops.has_stock_data = 1 — числовые
+ * остатки tastycoffee выуживаются из текстовых статусов и зашумляли
+ * sales_estimate / sales_gmv_estimate.
  */
 export async function diffStock(executor: SqlExecutor, date: string): Promise<number> {
   assertDateKey(date);
@@ -599,14 +673,19 @@ export async function diffStock(executor: SqlExecutor, date: string): Promise<nu
     `INSERT INTO stock_movements (product_id, date, quantity)
      SELECT curr.product_id, curr.date, curr.stock - prev.stock
        FROM daily_snapshots curr
+       JOIN products p ON p.id = curr.product_id
+       JOIN shops sh ON sh.id = p.shop_id AND sh.has_stock_data = 1
        JOIN daily_snapshots prev
          ON prev.product_id = curr.product_id
-        AND prev.date = date(curr.date, '-1 day')
-       JOIN products p ON p.id = curr.product_id
+        AND prev.date = (
+          SELECT MAX(s2.date) FROM daily_snapshots s2
+           WHERE s2.product_id = curr.product_id AND s2.date < curr.date
+        )
       WHERE curr.date = ?
         AND curr.stock IS NOT NULL
         AND prev.stock IS NOT NULL
         AND curr.stock <> prev.stock
+        AND prev.date >= date(curr.date, '-${DIFF_STOCK_MAX_GAP_DAYS} day')
         AND curr.product_id = (
           SELECT MIN(p2.id)
             FROM products p2
@@ -619,81 +698,85 @@ export async function diffStock(executor: SqlExecutor, date: string): Promise<nu
   return result.changes ?? 0;
 }
 
-export interface FreshnessOptions {
-  shopSlug: string;
+export interface ShopsFreshnessOptions {
   maxAgeHours: number;
   now: Date;
 }
 
-export interface FreshnessResult {
+export interface ShopFreshness {
+  slug: string;
   stale: boolean;
   ageHours: number | null;
   logged: boolean;
 }
 
 /**
+ * Freshness ВСЕХ активных магазинов одним запросом (аудит лимита
+ * subrequests: раньше проверялся только захардкоженный магазин, а на
+ * 10 магазинах поштучные проверки съели бы половину лимита 50).
  * Если успешного ingest не было дольше maxAgeHours, пишем failed-строку
  * в ingest_runs, чтобы статус был виден в /api/health и мониторинге.
+ * Повторные failed-строки за 24 часа не плодим (аудит H6).
  */
-export async function checkIngestFreshness(
+export async function checkShopsFreshness(
   executor: SqlExecutor,
-  options: FreshnessOptions,
-): Promise<FreshnessResult> {
-  const shops = await executor.all<{ id: number }>(
-    "SELECT id FROM shops WHERE slug = ?",
-    [options.shopSlug],
+  options: ShopsFreshnessOptions,
+): Promise<ShopFreshness[]> {
+  const shops = await executor.all<{
+    id: number;
+    slug: string;
+    last_ok_at: string | null;
+    last_freshness_at: string | null;
+  }>(
+    `SELECT s.id, s.slug,
+        (SELECT MAX(ir.finished_at) FROM ingest_runs ir
+          WHERE ir.shop_id = s.id AND ir.status = 'ok') AS last_ok_at,
+        (SELECT MAX(fr.started_at) FROM ingest_runs fr
+          WHERE fr.shop_id = s.id AND fr.source = 'freshness') AS last_freshness_at
+       FROM shops s
+      WHERE s.is_active = 1
+      ORDER BY s.id`,
   );
-  const shop = shops[0];
-  if (!shop) throw new Error(`Магазин не найден: ${options.shopSlug}`);
 
-  const latest = await executor.all<{ finished_at: string | null }>(
-    `SELECT finished_at FROM ingest_runs
-      WHERE shop_id = ? AND status = 'ok'
-      ORDER BY id DESC LIMIT 1`,
-    [shop.id],
-  );
-  const finishedAt = latest[0]?.finished_at ?? null;
+  const results: ShopFreshness[] = [];
+  for (const shop of shops) {
+    const finishedAt = shop.last_ok_at ?? null;
+    const ageMs = finishedAt
+      ? options.now.getTime() - new Date(finishedAt).getTime()
+      : Number.POSITIVE_INFINITY;
+    const stale = finishedAt == null || ageMs > options.maxAgeHours * 3_600_000;
 
-  const ageMs = finishedAt
-    ? options.now.getTime() - new Date(finishedAt).getTime()
-    : Number.POSITIVE_INFINITY;
-  const stale = finishedAt == null || ageMs > options.maxAgeHours * 3_600_000;
+    const lastFreshnessAt = shop.last_freshness_at ?? null;
+    const alreadyLogged =
+      lastFreshnessAt != null &&
+      options.now.getTime() - new Date(lastFreshnessAt).getTime() < 24 * 3_600_000;
 
-  // Аудит H6: не плодим failed-строки при повторных запусках за 24 часа
-  const lastFreshness = await executor.all<{ started_at: string | null }>(
-    `SELECT started_at FROM ingest_runs
-      WHERE shop_id = ? AND source = 'freshness'
-      ORDER BY id DESC LIMIT 1`,
-    [shop.id],
-  );
-  const lastFreshnessAt = lastFreshness[0]?.started_at ?? null;
-  const alreadyLogged =
-    lastFreshnessAt != null &&
-    options.now.getTime() - new Date(lastFreshnessAt).getTime() < 24 * 3_600_000;
+    let logged = false;
+    if (stale && !alreadyLogged) {
+      const message =
+        finishedAt == null
+          ? "Успешных ingest еще не было"
+          : `Нет успешного ingest ${Math.round(ageMs / 3_600_000)} ч (порог ${options.maxAgeHours} ч)`;
+      await executor.run(
+        `INSERT INTO ingest_runs
+           (shop_id, source, status, started_at, finished_at, products_seen, errors)
+         VALUES (?, 'freshness', 'failed', ?, ?, 0, ?)`,
+        [
+          shop.id,
+          options.now.toISOString(),
+          options.now.toISOString(),
+          JSON.stringify([{ message }]),
+        ],
+      );
+      logged = true;
+    }
 
-  let logged = false;
-  if (stale && !alreadyLogged) {
-    const message =
-      finishedAt == null
-        ? "Успешных ingest еще не было"
-        : `Нет успешного ingest ${Math.round(ageMs / 3_600_000)} ч (порог ${options.maxAgeHours} ч)`;
-    await executor.run(
-      `INSERT INTO ingest_runs
-         (shop_id, source, status, started_at, finished_at, products_seen, errors)
-       VALUES (?, 'freshness', 'failed', ?, ?, 0, ?)`,
-      [
-        shop.id,
-        options.now.toISOString(),
-        options.now.toISOString(),
-        JSON.stringify([{ message }]),
-      ],
-    );
-    logged = true;
+    results.push({
+      slug: shop.slug,
+      stale,
+      ageHours: Number.isFinite(ageMs) ? Math.round(ageMs / 3_600_000) : null,
+      logged,
+    });
   }
-
-  return {
-    stale,
-    ageHours: Number.isFinite(ageMs) ? Math.round(ageMs / 3_600_000) : null,
-    logged,
-  };
+  return results;
 }

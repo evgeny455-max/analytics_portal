@@ -1,9 +1,7 @@
-import { periodBounds, periodKey, PERIOD_TYPES, type PeriodType } from "@analytics/shared";
+import { periodKey, PERIOD_TYPES, type PeriodType } from "@analytics/shared";
 import { getDb, type D1Database } from "@/lib/d1";
 import { parseLegalInfo } from "@/lib/legal";
-import { scopeClause } from "./scope-sql";
 import {
-  getShop,
   listCategories,
   listShops,
   loadProductSlices,
@@ -60,12 +58,6 @@ function parseStockFilter(value: string | undefined): StockScopeFilter {
 
 function num(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function stockConditionForSnapshots(stockFilter: StockScopeFilter): string {
-  if (stockFilter === "in_stock") return " AND ds.in_stock = 1";
-  if (stockFilter === "out_of_stock") return " AND ds.in_stock = 0";
-  return "";
 }
 
 async function fetchPeriodKeys(
@@ -133,89 +125,6 @@ async function fetchPreviousMetricRow(
   );
 }
 
-async function fetchDiscountDepth(
-  db: D1Database,
-  shopId: number,
-  dimension: Dimension,
-  value: string,
-  stockFilter: StockScopeFilter,
-  periodType: PeriodType,
-  key: string,
-): Promise<number | null> {
-  const bounds = periodBounds(periodType, key);
-  const scope = scopeClause(dimension, value);
-  const row = await db
-    .prepare(
-      `SELECT AVG(
-         CASE
-           WHEN ds.old_price IS NOT NULL AND ds.old_price > ds.price
-           THEN (ds.old_price - ds.price) * 100.0 / ds.old_price
-         END
-       ) AS avg_depth
-         FROM daily_snapshots ds
-         JOIN products p ON p.id = ds.product_id
-         JOIN categories c ON c.id = p.category_id
-        WHERE ds.date BETWEEN ? AND ?
-          AND p.shop_id = ?
-          AND p.is_current = 1
-          AND ${scope.sql}${stockConditionForSnapshots(stockFilter)}`,
-    )
-    .bind(bounds.start, bounds.end, shopId, ...scope.params)
-    .first<{ avg_depth: number | null }>();
-  return num(row?.avg_depth);
-}
-
-function periodKeyExpression(periodType: PeriodType): string {
-  switch (periodType) {
-    case "day":
-      return "ds.date";
-    case "month":
-      return "substr(ds.date, 1, 7)";
-    case "quarter":
-      return `(substr(ds.date, 1, 4) || '-Q' || CAST((CAST(substr(ds.date, 6, 2) AS INTEGER) + 2) / 3 AS TEXT))`;
-    case "year":
-      return "substr(ds.date, 1, 4)";
-  }
-}
-
-async function fetchDiscountDepthSeries(
-  db: D1Database,
-  shopId: number,
-  dimension: Dimension,
-  value: string,
-  stockFilter: StockScopeFilter,
-  periodType: PeriodType,
-  fromKey: string | undefined,
-  toKey: string,
-): Promise<Map<string, number | null>> {
-  if (!fromKey) return new Map();
-  const fromBounds = periodBounds(periodType, fromKey);
-  const toBounds = periodBounds(periodType, toKey);
-  const scope = scopeClause(dimension, value);
-  const result = await db
-    .prepare(
-      `SELECT ${periodKeyExpression(periodType)} AS period_key,
-              AVG(
-                CASE
-                  WHEN ds.old_price IS NOT NULL AND ds.old_price > ds.price
-                  THEN (ds.old_price - ds.price) * 100.0 / ds.old_price
-                END
-              ) AS depth
-         FROM daily_snapshots ds
-         JOIN products p ON p.id = ds.product_id
-         JOIN categories c ON c.id = p.category_id
-        WHERE ds.date BETWEEN ? AND ?
-          AND p.shop_id = ?
-          AND p.is_current = 1
-          AND ${scope.sql}${stockConditionForSnapshots(stockFilter)}
-        GROUP BY period_key
-        ORDER BY period_key`,
-    )
-    .bind(fromBounds.start, toBounds.end, shopId, ...scope.params)
-    .all<{ period_key: string; depth: number | null }>();
-  return new Map((result.results ?? []).map((row) => [row.period_key, num(row.depth)]));
-}
-
 async function fetchSeries(
   db: D1Database,
   scopeType: string,
@@ -226,8 +135,8 @@ async function fetchSeries(
 ): Promise<SeriesPoint[]> {
   const result = await db
     .prepare(
-      `SELECT period_key, avg_price, avg_price_per_kg, discount_sku_pct, in_stock_pct,
-              reviews_total, reviews_delta, product_count, avg_rating,
+      `SELECT period_key, avg_price, avg_price_per_kg, discount_sku_pct, discount_depth_pct,
+              in_stock_pct, reviews_total, reviews_delta, product_count, avg_rating,
               sales_estimate, sales_gmv_estimate
          FROM aggregated_metrics
         WHERE scope_type = ? AND scope_ref = ? AND stock_filter = ?
@@ -241,6 +150,7 @@ async function fetchSeries(
       avg_price: number | null;
       avg_price_per_kg: number | null;
       discount_sku_pct: number | null;
+      discount_depth_pct: number | null;
       in_stock_pct: number | null;
       reviews_total: number | null;
       reviews_delta: number | null;
@@ -268,7 +178,9 @@ async function fetchSeries(
       avgPrice: num(row.avg_price),
       avgPricePerKg,
       discountSkuPct: num(row.discount_sku_pct),
-      discountDepthPct: null,
+      // Аудит 1.3: глубина скидки читается из витрины, а не сканирует
+      // daily_snapshots за весь период (~5M rows read на годовом периоде).
+      discountDepthPct: num(row.discount_depth_pct),
       inStockPct: num(row.in_stock_pct),
       reviewsTotal: num(row.reviews_total),
       reviewsDelta: rawDelta != null && rawDelta !== 0 ? rawDelta : derivedDelta,
@@ -416,7 +328,6 @@ async function fetchMultiSeries(
 function buildKpi(
   row: MetricRow | null,
   previous: MetricRow | null,
-  discountDepthPct: number | null,
   periodKeyValue: string,
 ): KpiSummary {
   const reviewsTotal = num(row?.reviews_total);
@@ -445,7 +356,7 @@ function buildKpi(
     avgPricePerKg,
     priceChangePct: num(row?.price_change_pct),
     discountSkuPct: num(row?.discount_sku_pct),
-    discountDepthPct,
+    discountDepthPct: num(row?.discount_depth_pct),
     avgRating: num(row?.avg_rating),
     ratingDelta: num(row?.rating_delta),
     reviewsTotal,
@@ -507,10 +418,9 @@ export async function getDashboardData(
 ): Promise<DashboardData | null> {
   const shops = await listShops(db);
   if (shops.length === 0) return null;
-  const shop =
-    (params.shop ? shops.find((item) => item.slug === params.shop) : null) ??
-    (await getShop("tastycoffee", db)) ??
-    shops[0]!;
+  // Магазин по умолчанию — первый активный (раньше был захардкожен
+  // tastycoffee, что ломало витрину при добавлении новых магазинов).
+  const shop = (params.shop ? shops.find((item) => item.slug === params.shop) : null) ?? shops[0]!;
 
   const [categories, slices] = await Promise.all([
     listCategories(shop.id, db),
@@ -540,36 +450,12 @@ export async function getDashboardData(
       ? params.key
       : (periodKeys[0] ?? periodKey(periodType, new Date().toISOString().slice(0, 10)));
 
-  const [row, previous, discountDepthPct, series, multiSeries] = await Promise.all([
+  const [row, previous, series, multiSeries] = await Promise.all([
     fetchMetricRow(db, scopeType, scopeRef, stockFilter, periodType, periodKeyValue),
     fetchPreviousMetricRow(db, scopeType, scopeRef, stockFilter, periodType, periodKeyValue),
-    fetchDiscountDepth(
-      db,
-      shop.id,
-      dimension,
-      resolved.value,
-      stockFilter,
-      periodType,
-      periodKeyValue,
-    ),
     fetchSeries(db, scopeType, scopeRef, stockFilter, periodType, periodKeyValue),
     fetchMultiSeries(db, dimension, periodType, periodKeyValue, stockFilter, categories),
   ]);
-
-  const depthSeries = await fetchDiscountDepthSeries(
-    db,
-    shop.id,
-    dimension,
-    resolved.value,
-    stockFilter,
-    periodType,
-    series[0]?.periodKey,
-    periodKeyValue,
-  );
-  const seriesWithDepth = series.map((point) => ({
-    ...point,
-    discountDepthPct: depthSeries.get(point.periodKey) ?? null,
-  }));
 
   return {
     shop,
@@ -584,8 +470,8 @@ export async function getDashboardData(
     periodKey: periodKeyValue,
     periodKeys,
     scopeLabel,
-    kpi: buildKpi(row, previous, discountDepthPct, periodKeyValue),
-    series: seriesWithDepth,
+    kpi: buildKpi(row, previous, periodKeyValue),
+    series,
     multiSeries,
     legal: parseLegalInfo(shop.legal_info),
     generatedAt: new Date().toISOString(),

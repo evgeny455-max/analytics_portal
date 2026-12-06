@@ -29,6 +29,15 @@ const GROUP_SIZE = 100;
  * атомарном db.batch(). Идентификаторы новых версий не нужны в JS:
  * теги и снимки ссылаются на текущую версию через скалярный подзапрос
  * по (shop_id, sku) — индекс idx_products_current_sku.
+ *
+ * Аудит D1-бюджета (100k rows written/day на Free tier): в steady state
+ * на один SKU в день достаточно ДВУХ записей (снимок + last_seen_at).
+ * Раньше каждый прогон безусловно переписывал все product_tags
+ * (DELETE + INSERT, ~2×N строк) и last_seen_at даже при повторных чанках
+ * того же дня — на 14 000 SKU это 150–200k записей в сутки. Теперь:
+ *   - теги пишутся диффом (только добавленные/удалённые);
+ *   - last_seen_at обновляется только при смене даты;
+ *   - идентичный снимок на ту же дату не переписывается.
  */
 const CURRENT_ID_SQL = `(SELECT id FROM products WHERE shop_id = ? AND is_current = 1 AND sku = ?)`;
 
@@ -63,6 +72,18 @@ interface ProductRow {
   category_id: number;
   valid_from: string;
   first_seen_at: string;
+  last_seen_at: string;
+  /** Текущие теги строки: GROUP_CONCAT через char(31). */
+  tag_list: string | null;
+  /** Снимок на дату dateKey (LEFT JOIN) — для пропуска идентичных upsert. */
+  snap_price: number | null;
+  snap_old_price: number | null;
+  snap_stock: number | null;
+  snap_stock_level: string | null;
+  snap_in_stock: number | null;
+  snap_rating: number | null;
+  snap_reviews_count: number | null;
+  snap_date: string | null;
 }
 
 interface Counters {
@@ -82,6 +103,27 @@ function chunk<T>(items: T[], size: number): T[][] {
 
 function placeholders(count: number): string {
   return new Array(count).fill("?").join(", ");
+}
+
+const TAG_SEPARATOR = String.fromCharCode(31);
+
+function parseTagList(value: string | null): string[] {
+  if (!value) return [];
+  return value.split(TAG_SEPARATOR).filter(Boolean);
+}
+
+/** Есть ли уже идентичный снимок на эту дату — чтобы не писать строку повторно. */
+function snapshotMatches(row: ProductRow | undefined, record: ProductRecord): boolean {
+  if (!row || row.snap_date == null) return false;
+  return (
+    row.snap_price === record.price &&
+    (row.snap_old_price ?? null) === (record.old_price ?? null) &&
+    (row.snap_stock ?? null) === (record.stock ?? null) &&
+    (row.snap_stock_level ?? null) === (record.stock_level ?? null) &&
+    (row.snap_in_stock ?? 0) === (record.in_stock ? 1 : 0) &&
+    (row.snap_rating ?? null) === (record.rating ?? null) &&
+    (row.snap_reviews_count ?? null) === (record.reviews_count ?? null)
+  );
 }
 
 export async function ingestBatch(
@@ -243,18 +285,26 @@ async function ingestGroup(
   group: ProductRecord[],
   counters: Counters,
 ): Promise<void> {
-  // 1. Текущие версии товаров из этой группы
+  // 1. Текущие версии товаров из этой группы + их теги + снимок дня.
+  //    Один SELECT вместо трёх запросов — экономия subrequests D1.
   const existing = new Map<string, ProductRow>();
   for (const skuChunk of chunk(group.map((record) => record.sku), SELECT_SKU_CHUNK)) {
     const result = await db
       .prepare(
-        `SELECT id, sku, external_id, name, brand, url, weight_g, image_url,
-                merchant_sku, rating_q, sourness, saturation, description_short, attributes,
-                category_id, valid_from, first_seen_at
-           FROM products
-          WHERE shop_id = ? AND is_current = 1 AND sku IN (${placeholders(skuChunk.length)})`,
+        `SELECT p.id, p.sku, p.external_id, p.name, p.brand, p.url, p.weight_g, p.image_url,
+                p.merchant_sku, p.rating_q, p.sourness, p.saturation, p.description_short,
+                p.attributes, p.category_id, p.valid_from, p.first_seen_at, p.last_seen_at,
+                (SELECT GROUP_CONCAT(pt.tag, char(31)) FROM product_tags pt
+                  WHERE pt.product_id = p.id) AS tag_list,
+                ds.price AS snap_price, ds.old_price AS snap_old_price, ds.stock AS snap_stock,
+                ds.stock_level AS snap_stock_level, ds.in_stock AS snap_in_stock,
+                ds.rating AS snap_rating, ds.reviews_count AS snap_reviews_count,
+                ds.date AS snap_date
+           FROM products p
+           LEFT JOIN daily_snapshots ds ON ds.product_id = p.id AND ds.date = ?
+          WHERE p.shop_id = ? AND p.is_current = 1 AND p.sku IN (${placeholders(skuChunk.length)})`,
       )
-      .bind(shopId, ...skuChunk)
+      .bind(dateKey, shopId, ...skuChunk)
       .all<ProductRow>();
     for (const row of result.results ?? []) existing.set(row.sku, row);
   }
@@ -270,6 +320,10 @@ async function ingestGroup(
 
     const current = existing.get(record.sku);
     const attributesJson = record.attributes ? JSON.stringify(record.attributes) : null;
+    // true, когда целевая строка товара создаётся в этом же батче и её id
+    // неизвестен в JS (новый товар или новая версия SCD-2): теги и снимок
+    // ссылаются на неё через скалярный подзапрос CURRENT_ID_SQL.
+    let rowCreatedInBatch = !current;
 
     if (!current) {
       statements.push(
@@ -315,14 +369,20 @@ async function ingestGroup(
         (current.attributes ?? null) !== attributesJson;
 
       if (!changed) {
-        statements.push(
-          db
-            .prepare(
-              `UPDATE products SET last_seen_at = MAX(last_seen_at, ?), is_active = 1
-                WHERE id = ?`,
-            )
-            .bind(dateKey, current.id),
-        );
+        // Аудит D1-бюджета: last_seen_at обновляем только при смене даты —
+        // повторные чанки того же дня не пишут строку повторно.
+        // Делистинг ставит is_active=0 только при last_seen_at < dateKey,
+        // поэтому случай «last_seen == dateKey и is_active == 0» невозможен.
+        if (current.last_seen_at < dateKey) {
+          statements.push(
+            db
+              .prepare(
+                `UPDATE products SET last_seen_at = MAX(last_seen_at, ?), is_active = 1
+                  WHERE id = ?`,
+              )
+              .bind(dateKey, current.id),
+          );
+        }
       } else {
         counters.updated += 1;
 
@@ -390,58 +450,89 @@ async function ingestGroup(
                 dateKey,
               ),
           );
+          rowCreatedInBatch = true;
         }
       }
     }
 
-    // Теги и снимки — в тот же batch; product_id через скалярный подзапрос.
-    statements.push(
-      db
-        .prepare(`DELETE FROM product_tags WHERE product_id = ${CURRENT_ID_SQL}`)
-        .bind(shopId, record.sku),
-    );
-    for (const tag of new Set(record.tags)) {
+    // Теги (аудит D1-бюджета): раньше каждый прогон делал DELETE всех тегов
+    // + INSERT всех тегов (~2×N записей на SKU ежедневно). Теперь пишем
+    // только разницу; строкам, созданным в этом батче, — все теги через
+    // CURRENT_ID_SQL (id появится при выполнении батча).
+    const nextTags = new Set(record.tags);
+    if (rowCreatedInBatch) {
+      for (const tag of nextTags) {
+        statements.push(
+          db
+            .prepare(
+              `INSERT OR IGNORE INTO product_tags (product_id, tag, tag_label)
+               VALUES (${CURRENT_ID_SQL}, ?, ?)`,
+            )
+            .bind(shopId, record.sku, tag, TAG_LABELS[tag] ?? tag),
+        );
+      }
+    } else if (current) {
+      const currentTags = new Set(parseTagList(current.tag_list));
+      for (const tag of nextTags) {
+        if (currentTags.has(tag)) continue;
+        statements.push(
+          db
+            .prepare(
+              `INSERT OR IGNORE INTO product_tags (product_id, tag, tag_label)
+               VALUES (?, ?, ?)`,
+            )
+            .bind(current.id, tag, TAG_LABELS[tag] ?? tag),
+        );
+      }
+      for (const tag of currentTags) {
+        if (nextTags.has(tag)) continue;
+        statements.push(
+          db
+            .prepare("DELETE FROM product_tags WHERE product_id = ? AND tag = ?")
+            .bind(current.id, tag),
+        );
+      }
+    }
+
+    // Снимок дня (аудит D1-бюджета): пропускаем upsert, если идентичная
+    // строка на эту дату уже записана (повторные чанки/ретраи того же дня).
+    // Для строк, созданных в батче, снимок обязателен.
+    const targetRow = current && !rowCreatedInBatch ? current : undefined;
+    if (!snapshotMatches(targetRow, record)) {
       statements.push(
         db
           .prepare(
-            `INSERT OR IGNORE INTO product_tags (product_id, tag, tag_label)
-             VALUES (${CURRENT_ID_SQL}, ?, ?)`,
+            `INSERT INTO daily_snapshots
+               (product_id, date, price, old_price, stock, stock_level, in_stock,
+                rating, reviews_count)
+             VALUES (${targetRow ? "?" : CURRENT_ID_SQL}, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (product_id, date) DO UPDATE SET
+               price = excluded.price,
+               old_price = excluded.old_price,
+               stock = excluded.stock,
+               stock_level = excluded.stock_level,
+               in_stock = excluded.in_stock,
+               rating = excluded.rating,
+               reviews_count = excluded.reviews_count`,
           )
-          .bind(shopId, record.sku, tag, TAG_LABELS[tag] ?? tag),
+          .bind(
+            ...(targetRow ? [targetRow.id] : [shopId, record.sku]),
+            dateKey,
+            record.price,
+            record.old_price,
+            record.stock,
+            record.stock_level,
+            record.in_stock ? 1 : 0,
+            record.rating,
+            record.reviews_count,
+          ),
       );
+      counters.snapshots += 1;
     }
-    statements.push(
-      db
-        .prepare(
-          `INSERT INTO daily_snapshots
-             (product_id, date, price, old_price, stock, stock_level, in_stock,
-              rating, reviews_count)
-           VALUES (${CURRENT_ID_SQL}, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT (product_id, date) DO UPDATE SET
-             price = excluded.price,
-             old_price = excluded.old_price,
-             stock = excluded.stock,
-             stock_level = excluded.stock_level,
-             in_stock = excluded.in_stock,
-             rating = excluded.rating,
-             reviews_count = excluded.reviews_count`,
-        )
-        .bind(
-          shopId,
-          record.sku,
-          dateKey,
-          record.price,
-          record.old_price,
-          record.stock,
-          record.stock_level,
-          record.in_stock ? 1 : 0,
-          record.rating,
-          record.reviews_count,
-        ),
-    );
-    counters.snapshots += 1;
   }
 
   // Аудит H5: одна атомарная транзакция на группу
-  await db.batch(statements);
+  if (statements.length > 0) {
+    await db.batch(statements);
+  }
 }

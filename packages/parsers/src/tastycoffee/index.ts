@@ -1,6 +1,7 @@
 import * as cheerio from "cheerio";
 import type { ProductRecord } from "@analytics/shared";
 import type { HtmlFetcher, ShopParser } from "../core/types";
+import { loadRobotsRules, robotsAllowsUrl } from "../core/robots";
 import { TASTYCOFFEE_ID, TASTY_CATEGORY_SLUGS, tastyBaseUrl } from "./constants";
 import { parseTastyProductPage } from "./product-page";
 
@@ -22,9 +23,11 @@ export class TastyCoffeeParser implements ShopParser {
   /**
    * Список карточек — из sitemap.xml магазина.
    * Отбрасываем страницы коллекций/служебные (они не 2-сегментные),
-   * парсятся только URL вида /<category>/<slug>.
+   * парсятся только URL вида /<category>/<slug>. Карточки дополнительно
+   * фильтруются по robots.txt (группа User-agent: *).
    */
   async discover(): Promise<string[]> {
+    const robots = await loadRobotsRules(this.fetcher, this.baseUrl);
     const response = await this.fetcher.get(`${this.baseUrl}/sitemap.xml`);
     const $ = cheerio.load(response.html, { xmlMode: true });
     const allowedHost = new URL(this.baseUrl).hostname;
@@ -47,7 +50,10 @@ export class TastyCoffeeParser implements ShopParser {
       const [category, slug] = segments;
       if (!category || !slug || !TASTY_CATEGORY_SLUGS.includes(category)) return;
 
-      urls.add(`${this.baseUrl}/${category}/${slug}`);
+      const candidate = new URL(`${this.baseUrl}/${category}/${slug}`);
+      if (!robotsAllowsUrl(candidate, robots)) return;
+
+      urls.add(candidate.toString());
     });
 
     return [...urls].sort();

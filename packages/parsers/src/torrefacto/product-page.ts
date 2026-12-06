@@ -87,6 +87,27 @@ function isInStock(availability: string): boolean {
   return !/OutOfStock|SoldOut|Discontinued|BackOrder|PreOrder/i.test(availability);
 }
 
+/**
+ * Сопоставление весовой фасовки и Schema.org Offer (аудит устойчивости):
+ * сначала ищем Offer с той же ценой — индексное сопоставление ломалось
+ * при рассинхроне порядка в разметке и приписывало наличие не той фасовке.
+ * Фолбэк на индекс — прежнее поведение для старой разметки.
+ */
+function matchHiddenOffer(
+  hidden: HiddenOffer[],
+  visible: VisibleOffer,
+  index: number,
+): HiddenOffer | null {
+  if (hidden.length === 0) return null;
+  if (visible.price != null) {
+    const byPrice = hidden.find(
+      (offer) => offer.price != null && Math.abs(offer.price - visible.price!) < 0.005,
+    );
+    if (byPrice) return byPrice;
+  }
+  return hidden[index] ?? null;
+}
+
 function characteristicKey(code: string | undefined, name: string): string {
   switch (code) {
     case "vid_kofe":
@@ -133,7 +154,12 @@ export function parseTorrefactoProductPage(html: string, pageUrl: string): Produ
     throw new ParseProductError("На странице нет Schema.org Product");
   }
 
-  const url = new URL(pageUrl);
+  let url: URL;
+  try {
+    url = new URL(pageUrl);
+  } catch {
+    throw new TorrefactoParseError(`Некорректный URL карточки: ${pageUrl}`);
+  }
   const segments = url.pathname.split("/").filter(Boolean);
   const externalId = segments[segments.length - 1] ?? "";
   if (!externalId) throw new TorrefactoParseError(`Не удалось определить slug: ${pageUrl}`);
@@ -170,7 +196,7 @@ export function parseTorrefactoProductPage(html: string, pageUrl: string): Produ
     price: offer.price,
     oldPrice: null,
   }))).map((visible, index) => {
-    const hidden = hiddenOffers[index];
+    const hidden = matchHiddenOffer(hiddenOffers, visible, index);
     const price = visible.price ?? hidden?.price ?? null;
     const weightLabel = visible.weightLabel ?? hidden?.name ?? null;
     const weightG = parseWeightGrams(weightLabel);

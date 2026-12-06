@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { SESSION_COOKIE, verifySessionToken } from "@/lib/session";
+import { SESSION_COOKIE, sessionKeyTag, verifySessionToken } from "@/lib/session";
 
 /**
  * Временная защита дашборда мастер-паролем (этап обкатки).
@@ -37,7 +37,10 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
 
   const secret = process.env.SESSION_SECRET;
   const token = request.cookies.get(SESSION_COOKIE)?.value;
-  if (await verifySessionToken(token, secret)) {
+  // Токен привязан к текущему ADMIN_PASSWORD (аудит 1.5): смена пароля
+  // мгновенно инвалидирует все выданные сессии.
+  const keyTag = await sessionKeyTag(process.env.ADMIN_PASSWORD);
+  if (await verifySessionToken(token, secret, keyTag)) {
     return NextResponse.next();
   }
 

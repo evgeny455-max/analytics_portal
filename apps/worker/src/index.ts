@@ -1,5 +1,5 @@
 import {
-  checkIngestFreshness,
+  checkShopsFreshness,
   diffStock,
   rollupDay,
   rollupPeriod,
@@ -8,9 +8,18 @@ import {
 import { periodKey, toDateKey } from "@analytics/shared";
 import { D1Executor, type D1Database } from "./d1";
 
-const DAILY_CRON = "0 1 * * *"; // 04:00 MSK
-const WEEKLY_CRON = "0 2 * * SUN"; // воскресенье, 05:00 MSK
-const SHOP_SLUG = "tastycoffee";
+const DAILY_CRON = "30 3 * * *"; // 03:30 UTC = 06:30 MSK
+const WEEKLY_CRON = "0 4 * * SUN"; // воскресенье, 04:00 UTC = 07:00 MSK
+
+/**
+ * Окно пересчёта daily-задачи. Ингест GitHub Actions стартует в 23:00 UTC
+ * и при 3+ магазинах идёт 1–3 часа: последние чанки могут приезжать уже
+ * после полуночи. Раньше «вчера» считалось один раз и навсегда — день с
+ * опоздавшими чанками оставался битым (включая месяц, который собирается
+ * из day-строк). Окно гарантирует пересчёт: rollupDay и diffStock
+ * идемпотентны (DELETE + INSERT за дату).
+ */
+const RECOMPUTE_WINDOW_DAYS = 3;
 
 export interface Env {
   DB: D1Database;
@@ -44,18 +53,20 @@ export default {
 
 async function runDaily(executor: SqlExecutor, now: Date): Promise<void> {
   const today = toDateKey(now);
-  const yesterday = toDateKey(new Date(now.getTime() - 86_400_000));
 
-  const freshness = await checkIngestFreshness(executor, {
-    shopSlug: SHOP_SLUG,
+  // Freshness по всем активным магазинам (не только первому пилоту)
+  const freshness = await checkShopsFreshness(executor, {
     maxAgeHours: 26,
     now,
   });
 
-  const movements = await diffStock(executor, yesterday);
-
-  const dayRows =
-    (await rollupDay(executor, yesterday)) + (await rollupDay(executor, today));
+  let movements = 0;
+  let dayRows = 0;
+  for (let offset = RECOMPUTE_WINDOW_DAYS; offset >= 1; offset -= 1) {
+    const date = toDateKey(new Date(now.getTime() - offset * 86_400_000));
+    movements += await diffStock(executor, date);
+    dayRows += await rollupDay(executor, date);
+  }
 
   const monthKey = periodKey("month", today);
   const monthRows = await rollupPeriod(executor, "month", monthKey);
@@ -69,7 +80,7 @@ async function runDaily(executor: SqlExecutor, now: Date): Promise<void> {
     JSON.stringify({
       task: "daily",
       today,
-      yesterday,
+      windowDays: RECOMPUTE_WINDOW_DAYS,
       freshness,
       movements,
       dayRows,

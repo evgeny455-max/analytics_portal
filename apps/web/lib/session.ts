@@ -5,6 +5,8 @@ export const SESSION_COOKIE = "ap_session";
 export const SESSION_TTL_SECONDS = 12 * 60 * 60;
 
 const TOKEN_VERSION = "v1";
+/** Тег для токенов, у которых ADMIN_PASSWORD ещё не был задан. */
+const KEY_TAG_NO_PASSWORD = "no-password";
 const encoder = new TextEncoder();
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -38,12 +40,24 @@ export async function verifyAdminPassword(
   return timingSafeEqualHex(providedHash, expectedHash);
 }
 
+/**
+ * Привязка токенов сессии к текущему мастер-паролю (аудит 1.5): смена
+ * ADMIN_PASSWORD мгновенно инвалидирует все выданные cookie, не дожидаясь
+ * окончания их 12-часового TTL. В HMAC-подпись входит короткий тег —
+ * хэш-префикс пароля, поэтому сам пароль из токена не восстановить.
+ */
+export async function sessionKeyTag(adminPassword: string | undefined): Promise<string> {
+  if (!adminPassword) return KEY_TAG_NO_PASSWORD;
+  return (await sha256Hex(adminPassword)).slice(0, 16);
+}
+
 export async function createSessionToken(
   secret: string,
+  keyTag: string,
   ttlSeconds: number = SESSION_TTL_SECONDS,
 ): Promise<string> {
   const expiresAt = Math.floor(Date.now() / 1000) + ttlSeconds;
-  const payload = `${TOKEN_VERSION}.${expiresAt}`;
+  const payload = `${TOKEN_VERSION}.${keyTag}.${expiresAt}`;
   const signature = await hmacSha256Hex(secret, payload);
   return `${payload}.${signature}`;
 }
@@ -51,19 +65,21 @@ export async function createSessionToken(
 export async function verifySessionToken(
   token: string | undefined,
   secret: string | undefined,
+  keyTag: string = KEY_TAG_NO_PASSWORD,
   nowSeconds: number = Math.floor(Date.now() / 1000),
 ): Promise<boolean> {
   if (!token || !secret) return false;
   const parts = token.split(".");
-  if (parts.length !== 3) return false;
-  const [version, expiresRaw, signature] = parts;
-  if (version !== TOKEN_VERSION || !expiresRaw || !signature) return false;
+  if (parts.length !== 4) return false;
+  const [version, tokenKeyTag, expiresRaw, signature] = parts;
+  if (version !== TOKEN_VERSION || !tokenKeyTag || !expiresRaw || !signature) return false;
+  if (tokenKeyTag !== keyTag) return false;
   if (!/^\d+$/.test(expiresRaw)) return false;
 
   const expiresAt = Number(expiresRaw);
   if (!Number.isFinite(expiresAt) || expiresAt <= nowSeconds) return false;
 
-  const expected = await hmacSha256Hex(secret, `${version}.${expiresRaw}`);
+  const expected = await hmacSha256Hex(secret, `${version}.${tokenKeyTag}.${expiresRaw}`);
   return timingSafeEqualHex(expected, signature);
 }
 

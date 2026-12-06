@@ -12,6 +12,7 @@ import { KpiCards } from "@/components/dashboard/kpi-cards";
 import { LegalCard } from "@/components/dashboard/legal-card";
 import { ProductsTable } from "@/components/dashboard/products-table";
 import { formatPeriodKey } from "@/lib/format";
+import { requireSession } from "@/lib/require-session";
 import { getDashboardData } from "@/lib/queries/dashboard";
 import { getProductList, parseProductListParams } from "@/lib/queries/products";
 import { DIMENSION_LABELS, PERIOD_LABELS } from "@/lib/queries/types";
@@ -33,6 +34,9 @@ function flattenSearchParams(
 }
 
 export default async function DashboardPage({ searchParams }: HomePageProps) {
+  // Защита в глубину: сессию проверяет и middleware, и сама страница.
+  await requireSession();
+
   const raw = await searchParams;
   const flat = flattenSearchParams(raw);
 
