@@ -2,6 +2,10 @@ packages:
   - "apps/*"
   - "packages/*"
 
+# Windows + Next.js standalone (OpenNext): реальные каталоги вместо
+# pnpm-symlink'ов, чтобы не ловить EPERM и не терять транзитивные пакеты.
+nodeLinker: hoisted
+
 allowBuilds:
   esbuild: true
   sharp: true

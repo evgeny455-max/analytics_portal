@@ -1,110 +1,188 @@
+import { logoutAction } from "./actions";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { ComparisonChart } from "@/components/charts/comparison-chart";
+import { PriceDiscountChart } from "@/components/charts/price-discount-chart";
+import { StockReviewsChart } from "@/components/charts/stock-reviews-chart";
+import { ControlBar } from "@/components/dashboard/control-bar";
+import { KpiCards } from "@/components/dashboard/kpi-cards";
+import { LegalCard } from "@/components/dashboard/legal-card";
+import { ProductsTable } from "@/components/dashboard/products-table";
+import { formatPeriodKey } from "@/lib/format";
+import { getDashboardData } from "@/lib/queries/dashboard";
+import { getProductList, parseProductListParams } from "@/lib/queries/products";
+import { DIMENSION_LABELS, PERIOD_LABELS } from "@/lib/queries/types";
 
-export default function HomePage() {
+export const dynamic = "force-dynamic";
+
+interface HomePageProps {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}
+
+function flattenSearchParams(
+  raw: Record<string, string | string[] | undefined>,
+): Record<string, string | undefined> {
+  const result: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    result[key] = Array.isArray(value) ? value[0] : value;
+  }
+  return result;
+}
+
+export default async function DashboardPage({ searchParams }: HomePageProps) {
+  const raw = await searchParams;
+  const flat = flattenSearchParams(raw);
+
+  const dashboard = await getDashboardData({
+    shop: flat.shop,
+    dimension: flat.dimension,
+    value: flat.value,
+    period: flat.period,
+    key: flat.key,
+  });
+
+  if (!dashboard) {
+    return (
+      <main className="container py-16">
+        <Card>
+          <CardHeader>
+            <CardTitle>Данных пока нет</CardTitle>
+            <CardDescription>
+              Добавьте магазин и загрузите снимки через <code>POST /api/ingest</code>.
+            </CardDescription>
+          </CardHeader>
+        </Card>
+      </main>
+    );
+  }
+
+  const listParams = parseProductListParams(flat);
+  const productList = await getProductList({
+    shopSlug: dashboard.shop.slug,
+    ...listParams,
+  });
+
+  const scopeDescription = `${DIMENSION_LABELS[dashboard.dimension]} · ${dashboard.scopeLabel} · ${
+    PERIOD_LABELS[dashboard.periodType]
+  } ${formatPeriodKey(dashboard.periodKey)}`;
+
   return (
-    <main className="container py-10">
-      <div className="mb-8 flex flex-col gap-3">
-        <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-3xl font-bold tracking-tight">Analytics Portal</h1>
-          <Badge variant="secondary">MVP · этап 2</Badge>
+    <main className="container space-y-4 py-6">
+      <header className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-2xl font-bold tracking-tight">Analytics Portal</h1>
+            <Badge variant="secondary">BI · этап 4</Badge>
+            <Badge variant="outline">закрытая обкатка</Badge>
+          </div>
+          <p className="mt-1 max-w-3xl text-sm text-muted-foreground">
+            {dashboard.shop.name}: цены, скидки, наличие, рейтинг, отзывы и профессиональные
+            срезы по категориям, регионам, кофеину, обжарке и способу обработки.
+          </p>
         </div>
-        <p className="max-w-2xl text-muted-foreground">
-          Ежедневная аналитика витрины{" "}
-          <span className="font-medium text-foreground">Tasty Coffee</span>: цены и скидки,
-          наличие, рейтинг и отзывы. Данные принимает{" "}
-          <code className="rounded bg-muted px-1.5 py-0.5 text-xs">POST /api/ingest</code>.
-        </p>
-      </div>
+        <div className="flex items-center gap-2">
+          <div className="text-right text-xs text-muted-foreground">
+            <div>обновлено {new Date(dashboard.generatedAt).toLocaleString("ru-RU")}</div>
+            <div>период: {scopeDescription}</div>
+          </div>
+          <form action={logoutAction}>
+            <Button type="submit" variant="outline" size="sm">
+              Выйти
+            </Button>
+          </form>
+        </div>
+      </header>
 
-      <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <Card>
-          <CardHeader className="pb-2">
-            <CardDescription>Приём данных</CardDescription>
-            <CardTitle className="text-2xl">/api/ingest</CardTitle>
-          </CardHeader>
-          <CardContent className="text-xs text-muted-foreground">
-            Bearer-токен, zod-валидация, чанки до 500 SKU
-          </CardContent>
-        </Card>
+      <ControlBar
+        shops={dashboard.shops}
+        categories={dashboard.categories}
+        slices={dashboard.slices}
+        dimension={dashboard.dimension}
+        value={dashboard.value}
+        periodType={dashboard.periodType}
+        periodKey={dashboard.periodKey}
+        periodKeys={dashboard.periodKeys}
+        searchParams={flat}
+      />
 
-        <Card>
-          <CardHeader className="pb-2">
-            <CardDescription>Хранилище</CardDescription>
-            <CardTitle className="text-2xl">Cloudflare D1</CardTitle>
-          </CardHeader>
-          <CardContent className="text-xs text-muted-foreground">
-            SCD-2 справочник, ежедневные снимки, теги
-          </CardContent>
-        </Card>
+      <KpiCards kpi={dashboard.kpi} />
 
-        <Card>
-          <CardHeader className="pb-2">
-            <CardDescription>Проверка состояния</CardDescription>
-            <CardTitle className="text-2xl">/api/health</CardTitle>
-          </CardHeader>
-          <CardContent className="text-xs text-muted-foreground">
-            Живые счетчики D1 и последний ingest
-          </CardContent>
-        </Card>
+      <LegalCard legal={dashboard.legal} />
 
-        <Card>
-          <CardHeader className="pb-2">
-            <CardDescription>Пилотный магазин</CardDescription>
-            <CardTitle className="text-2xl">Tasty Coffee</CardTitle>
-          </CardHeader>
-          <CardContent className="text-xs text-muted-foreground">
-            ~2995 карточек из sitemap (coffee, tea, accessories, chocolate, giftbox)
-          </CardContent>
-        </Card>
-      </section>
-
-      <section className="mt-6 grid gap-4 lg:grid-cols-2">
+      <section className="grid gap-4 xl:grid-cols-2">
         <Card>
           <CardHeader>
-            <CardTitle>Как отправить данные</CardTitle>
-            <CardDescription>CLI поддерживает файл и прямой парсинг.</CardDescription>
+            <CardTitle>Динамика цены и скидок</CardTitle>
+            <CardDescription>
+              Средняя цена (левая ось) и доля SKU со скидкой (правая ось) по периодам.
+            </CardDescription>
           </CardHeader>
           <CardContent>
-            <pre className="overflow-x-auto rounded-lg bg-muted p-4 text-xs leading-relaxed">
-{`# из сохраненного JSON
-pnpm ingest --file out/classic-coffee.json \\
-  --endpoint http://localhost:8788/api/ingest \\
-  --token dev-ingest-token
-
-# сразу с парсингом (50 карточек)
-pnpm ingest --limit 50 --token dev-ingest-token`}
-            </pre>
+            <PriceDiscountChart data={dashboard.series} />
           </CardContent>
         </Card>
 
         <Card>
           <CardHeader>
-            <CardTitle>Формат запроса</CardTitle>
-            <CardDescription>Идемпотентно по (SKU, дата).</CardDescription>
+            <CardTitle>Наличие и прирост отзывов</CardTitle>
+            <CardDescription>
+              Доля SKU в наличии и прирост отзывов. Для дня прирост считается к предыдущему
+              снимку.
+            </CardDescription>
           </CardHeader>
           <CardContent>
-            <pre className="overflow-x-auto rounded-lg bg-muted p-4 text-xs leading-relaxed">
-{`POST /api/ingest
-Authorization: Bearer <INGEST_TOKEN>
-Content-Type: application/json
-
-{
-  "shop": "tastycoffee",
-  "collected_at": "2026-12-05T09:00:00Z",
-  "source": "cli",
-  "full": false,
-  "is_final": true,
-  "products": [ /* <= 500 SKU */ ]
-}`}
-            </pre>
+            <StockReviewsChart data={dashboard.series} />
           </CardContent>
         </Card>
       </section>
 
-      <p className="mt-6 text-xs text-muted-foreground">
-        Раздел с интерактивной аналитикой появится на этапе 5 (анонимный Access Token).
-      </p>
+      <Card>
+        <CardHeader>
+          <CardTitle>
+            Сравнение:{" "}
+            {dashboard.comparisonDimension === "category"
+              ? "категории"
+              : DIMENSION_LABELS[dashboard.comparisonDimension].toLowerCase()}
+          </CardTitle>
+          <CardDescription>
+            Значения за {formatPeriodKey(dashboard.periodKey)}. Переключайте метрику над
+            диаграммой. Топ-12 значений по количеству SKU.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <ComparisonChart data={dashboard.comparison} />
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Товары</CardTitle>
+          <CardDescription>
+            Таблица SKU с поиском, фильтрами, сортировкой и переходом в детальную карточку.
+            Клик по заголовку сортирует на сервере.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          {productList ? (
+            <ProductsTable
+              shopSlug={dashboard.shop.slug}
+              params={{ shopSlug: dashboard.shop.slug, ...listParams }}
+              data={productList}
+              searchParams={flat}
+              dashboardScope={`${dashboard.scopeLabel}, ${formatPeriodKey(dashboard.periodKey)}`}
+            />
+          ) : (
+            <p className="text-sm text-muted-foreground">Не удалось загрузить товары.</p>
+          )}
+        </CardContent>
+      </Card>
+
+      <footer className="pb-6 text-[11px] leading-relaxed text-muted-foreground">
+        GMV-коридор — модельная оценка по приросту отзывов (reviews_delta × 50…85 ₽), а не
+        фактическая выручка. Юридические и финансовые данные — из открытых источников
+        (ЕГРЮЛ / ГИР БО / ФНС) и носят справочный характер.
+      </footer>
     </main>
   );
 }

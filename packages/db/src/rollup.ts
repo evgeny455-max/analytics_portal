@@ -7,7 +7,8 @@ export type ScopeType =
   | "brand"
   | "region"
   | "caffeine"
-  | "roast";
+  | "roast"
+  | "processing";
 export type AggregatedPeriodType = PeriodType;
 
 interface MetricRow {
@@ -150,9 +151,10 @@ interface DayScopeRow {
 }
 
 async function fetchDayScope(executor: SqlExecutor, date: string): Promise<DayScopeRow[]> {
-  // D1: не более 5 terms в compound SELECT — поэтому два запроса (5 + 1),
-  // а не один UNION ALL из 6 веток. Срезы region/caffeine/roast строятся
-  // из JSON характеристик products.attributes (миграция 0003), только кофе.
+  // D1: не более 5 terms в compound SELECT — поэтому два запроса (5 + 2),
+  // а не один UNION ALL из 7 веток. Срезы region/caffeine/roast/processing
+  // строятся из JSON характеристик products.attributes (миграции 0003–0004),
+  // только кофе.
   const aggregates = `
        COUNT(DISTINCT b.product_id) AS product_count,
        AVG(b.price) AS avg_price,
@@ -164,6 +166,29 @@ async function fetchDayScope(executor: SqlExecutor, date: string): Promise<DaySc
        COALESCE(SUM(b.reviews_count), 0) AS reviews_total`;
 
   const roastRaw = `lower(json_extract(p.attributes, '$."Степень обжарки"'))`;
+  const processingRaw = `json_extract(p.attributes, '$."Способ обработки"')`;
+  // lower()/LIKE в SQLite без ICU не меняют регистр кириллицы, поэтому
+  // для legacy-значений проверяем оба регистра первой буквы.
+  const processingNorm = `CASE WHEN json_valid(p.attributes) THEN
+         COALESCE(
+           json_extract(p.attributes, '$."Обработка (норм.)"'),
+           CASE
+             WHEN ${processingRaw} LIKE '%анаэроб%' OR ${processingRaw} LIKE '%Анаэроб%'
+               OR ${processingRaw} LIKE '%anaerob%' THEN 'Анаэробный'
+             WHEN ${processingRaw} LIKE '%хани%' OR ${processingRaw} LIKE '%Хани%'
+               OR ${processingRaw} LIKE '%honey%' THEN 'Хани'
+             WHEN ${processingRaw} LIKE '%смес%' OR ${processingRaw} LIKE '%Смес%'
+               OR ${processingRaw} LIKE '%blend%' THEN 'Смесь'
+             WHEN ${processingRaw} LIKE '%мыт%' OR ${processingRaw} LIKE '%Мыт%'
+               OR ${processingRaw} LIKE '%washed%' THEN 'Мытый'
+             WHEN ${processingRaw} LIKE '%натурал%' OR ${processingRaw} LIKE '%Натурал%'
+               OR ${processingRaw} LIKE '%natural%' THEN 'Натуральный'
+             WHEN ${processingRaw} LIKE '%этилацетат%' OR ${processingRaw} LIKE '%Этилацетат%'
+               OR ${processingRaw} LIKE '%ethyl acetate%' THEN 'Без кофеина (EA)'
+             WHEN trim(COALESCE(${processingRaw}, '')) <> '' THEN trim(${processingRaw})
+           END
+         )
+       END`;
 
   const baseCte = `WITH base AS (
        SELECT
@@ -198,6 +223,7 @@ async function fetchDayScope(executor: SqlExecutor, date: string): Promise<DaySc
              END
            )
          END AS roast_norm,
+         ${processingNorm} AS processing_norm,
          EXISTS (
            SELECT 1 FROM product_tags t
             WHERE t.product_id = p.id AND t.tag = 'decaf'
@@ -240,18 +266,24 @@ async function fetchDayScope(executor: SqlExecutor, date: string): Promise<DaySc
     [date],
   );
 
-  // Запрос 2 (1 term): roast
-  const roast = await executor.all<DayScopeRow>(
+  // Запрос 2 (2 terms): roast + processing
+  const roastAndProcessing = await executor.all<DayScopeRow>(
     `${baseCte}
      SELECT 'roast' AS scope_type, b.roast_norm AS scope_ref,${aggregates}
        FROM base b
        JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
       WHERE b.roast_norm IS NOT NULL
-      GROUP BY b.roast_norm`,
+      GROUP BY b.roast_norm
+     UNION ALL
+     SELECT 'processing' AS scope_type, b.processing_norm AS scope_ref,${aggregates}
+       FROM base b
+       JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
+      WHERE b.processing_norm IS NOT NULL AND b.processing_norm <> ''
+      GROUP BY b.processing_norm`,
     [date],
   );
 
-  return [...core, ...roast];
+  return [...core, ...roastAndProcessing];
 }
 
 /**

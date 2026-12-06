@@ -17,6 +17,8 @@ export const TAG_LABELS: Record<string, string> = {
   capsules: "Кофе в капсулах",
   washed: "Мытый",
   natural: "Натуральный",
+  honey: "Хани",
+  anaerobic: "Анаэробный",
   blend: "Смесь",
   lowcaf: "Лоу-каф",
   // Способы заваривания (cooking_methods) — slug через slugifyRu

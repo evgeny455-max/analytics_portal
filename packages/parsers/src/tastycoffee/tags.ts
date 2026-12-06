@@ -55,6 +55,8 @@ const USED_FOR_TAGS: Record<string, string> = {
 const PROCESSING_TAGS: Record<string, string> = {
   мытый: "washed",
   натуральный: "natural",
+  хани: "honey",
+  анаэробный: "anaerobic",
   смесь: "blend",
 };
 

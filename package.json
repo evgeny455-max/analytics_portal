@@ -7,12 +7,17 @@
     "parse:tastycoffee": "tsx scripts/parse-tastycoffee.ts",
     "ingest": "tsx scripts/ingest.ts",
     "rollup": "tsx scripts/rollup.ts",
-    "web:build": "pnpm --filter @analytics/web pages:build",
+    "legal:update": "tsx scripts/update-legal-info.ts",
+    "legal:update:remote": "tsx scripts/update-legal-info.ts --remote",
+    "web:build": "pnpm --filter @analytics/web cf:build",
     "web:preview": "pnpm --filter @analytics/web preview",
+    "web:deploy": "pnpm --filter @analytics/web deploy",
     "worker:dev": "pnpm --filter @analytics/worker dev:shared",
     "worker:deploy": "pnpm --filter @analytics/worker run deploy",
     "db:migrate:local": "wrangler d1 migrations apply analytics-db --local -c apps/web/wrangler.toml",
+    "db:migrate:remote": "wrangler d1 migrations apply analytics-db --remote -c apps/web/wrangler.toml",
     "db:query:local": "wrangler d1 execute analytics-db --local -c apps/web/wrangler.toml",
+    "db:query:remote": "wrangler d1 execute analytics-db --remote -c apps/web/wrangler.toml",
     "db:reset:local": "node scripts/reset-local-db.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && pnpm --filter @analytics/web typecheck && pnpm --filter @analytics/worker typecheck"
   },
@@ -20,6 +25,6 @@
     "@types/node": "^22.10.0",
     "tsx": "^4.19.0",
     "typescript": "^5.7.0",
-    "wrangler": "^4.0.0"
+    "wrangler": "^4.171.0"
   }
 }

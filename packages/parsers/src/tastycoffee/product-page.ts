@@ -158,7 +158,25 @@ function extractAttributes(
     if (normalized) attributes["Обжарка (норм.)"] = normalized;
   }
 
+  const processing = attributes["Способ обработки"];
+  if (processing) {
+    const normalized = normalizeProcessingLabel(processing);
+    if (normalized) attributes["Обработка (норм.)"] = normalized;
+  }
+
   return Object.keys(attributes).length > 0 ? attributes : null;
+}
+
+/** Нормализация способа обработки (та же логика, что в rollup). */
+function normalizeProcessingLabel(value: string): string | null {
+  const v = value.toLocaleLowerCase("ru");
+  if (v.includes("анаэроб") || v.includes("anaerob")) return "Анаэробный";
+  if (v.includes("хани") || v.includes("honey")) return "Хани";
+  if (v.includes("смес") || v.includes("blend")) return "Смесь";
+  if (v.includes("мыт") || v.includes("washed")) return "Мытый";
+  if (v.includes("натурал") || v.includes("natural")) return "Натуральный";
+  if (v.includes("этилацетат") || v.includes("ethyl acetate")) return "Без кофеина (EA)";
+  return value.replace(/\s+/g, " ").trim() || null;
 }
 
 /** Нормализация степени обжарки к основным бакетам (та же логика, что в rollup). */

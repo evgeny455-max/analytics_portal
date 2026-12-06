@@ -56,7 +56,7 @@ jobs:
             exit 1
           fi
 
-          # Аудит C6: чанки по 250 — в лимит CPU (10 мс) бесплатного Pages-функции
+          # Чанки по 250 — запас по CPU-лимиту Cloudflare Workers и размеру batch
           if [ -n "$LIMIT_INPUT" ]; then
             echo "Тестовый прогон: limit=$LIMIT_INPUT (без делистинга)"
             pnpm ingest --endpoint "$INGEST_URL" --token "$INGEST_TOKEN" --chunk-size 250 --limit "$LIMIT_INPUT"

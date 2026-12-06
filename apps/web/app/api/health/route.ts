@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import { getDb } from "@/lib/d1";
 
-export const runtime = "edge";
 export const dynamic = "force-dynamic";
 
 interface HealthStats {

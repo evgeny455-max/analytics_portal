@@ -4,7 +4,6 @@ import { verifyIngestToken } from "@/lib/auth";
 import { getDb, getEnv } from "@/lib/d1";
 import { IngestError, ingestBatch } from "@/lib/ingest";
 
-export const runtime = "edge";
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request): Promise<Response> {

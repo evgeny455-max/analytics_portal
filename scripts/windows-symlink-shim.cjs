@@ -1,11 +1,11 @@
 "use strict";
 
 /**
- * Windows-шим для сборки Vercel/next-on-pages.
+ * Windows-шим для сборки Next.js standalone / @opennextjs/cloudflare.
  *
- * Vercel CLI создает symlink'и в .vercel/output/functions (дедупликация RSC),
- * а на Windows без Developer Mode это EPERM. Подменяем:
- *  - каталоги → junction (не требует прав администратора);
+ * Next.js создает symlink'и в .next/standalone, а на Windows без Developer
+ * Mode это EPERM. Подменяем:
+ *  - каталоги → junction или копия (не требует прав администратора);
  *  - файлы → копия.
  */
 

@@ -1,11 +1,15 @@
-# Конфиг Pages-проекта (Next.js через @cloudflare/next-on-pages).
-# Локально database_id — заглушка; на этапе 3 подставить ID из `wrangler d1 create`.
+# Worker-конфиг Next.js приложения через @opennextjs/cloudflare.
+# Cloudflare Workers + Static Assets (Pages для новых проектов — legacy).
 # Миграции лежат в packages/db/migrations (единый источник схемы).
 
 name = "analytics-portal-web"
+main = ".open-next/worker.js"
 compatibility_date = "2026-12-01"
-compatibility_flags = ["nodejs_compat"]
-pages_build_output_dir = ".vercel/output/static"
+compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
+
+[assets]
+directory = ".open-next/assets"
+binding = "ASSETS"
 
 [[d1_databases]]
 binding = "DB"

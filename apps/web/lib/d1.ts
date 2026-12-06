@@ -1,4 +1,4 @@
-import { getRequestContext } from "@cloudflare/next-on-pages";
+import { getCloudflareContext } from "@opennextjs/cloudflare";
 
 /**
  * Минимальные структурные типы D1, чтобы не конфликтовать
@@ -35,10 +35,11 @@ export interface Env {
   DB: D1Database;
   INGEST_TOKEN?: string;
   SESSION_SECRET?: string;
+  ADMIN_PASSWORD?: string;
 }
 
 export function getEnv(): Env {
-  const context = getRequestContext() as unknown as { env: Env };
+  const context = getCloudflareContext() as unknown as { env: Env };
   return context.env;
 }
 
