@@ -4,15 +4,11 @@ import {
   type CategorySlug,
   type ProductRecord,
 } from "@analytics/shared";
+import { ParseProductError } from "../core/errors";
 import { extractTastyProduct, type TastyProduct } from "./nuxt-payload";
 import { slugifyRu, tagsForTastyProduct } from "./tags";
 
-export class ParseProductError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "ParseProductError";
-  }
-}
+export { ParseProductError } from "../core/errors";
 
 interface LdOffer {
   price?: string | number;

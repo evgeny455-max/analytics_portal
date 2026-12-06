@@ -34,6 +34,7 @@ export interface ShopRow {
   name: string;
   base_url: string;
   legal_info: string | null;
+  has_stock_data: number;
 }
 
 export interface CategoryOption {
@@ -64,6 +65,7 @@ export interface MetricRow {
   period_key: string;
   product_count: number;
   avg_price: number | null;
+  avg_price_per_kg: number | null;
   min_price: number | null;
   max_price: number | null;
   price_start: number | null;
@@ -78,6 +80,7 @@ export interface MetricRow {
   reviews_total: number | null;
   reviews_delta: number | null;
   sales_estimate: number | null;
+  sales_gmv_estimate: number | null;
 }
 
 export interface KpiSummary {
@@ -88,6 +91,7 @@ export interface KpiSummary {
   productCount: number;
   inStockPct: number | null;
   avgPrice: number | null;
+  avgPricePerKg: number | null;
   priceChangePct: number | null;
   discountSkuPct: number | null;
   discountDepthPct: number | null;
@@ -97,11 +101,14 @@ export interface KpiSummary {
   reviewsDelta: number | null;
   gmvLow: number | null;
   gmvHigh: number | null;
+  salesEstimate: number | null;
+  salesGmv: number | null;
 }
 
 export interface SeriesPoint {
   periodKey: string;
   avgPrice: number | null;
+  avgPricePerKg: number | null;
   discountSkuPct: number | null;
   discountDepthPct: number | null;
   inStockPct: number | null;
@@ -109,17 +116,22 @@ export interface SeriesPoint {
   reviewsTotal: number | null;
   productCount: number;
   avgRating: number | null;
+  salesEstimate: number | null;
+  salesGmv: number | null;
 }
 
 export interface MultiSeriesPoint {
   periodKey: string;
   avgPrice: number | null;
+  avgPricePerKg: number | null;
   inStockPct: number | null;
   discountSkuPct: number | null;
   avgRating: number | null;
   reviewsDelta: number | null;
   reviewsTotal: number | null;
   productCount: number;
+  salesEstimate: number | null;
+  salesGmv: number | null;
 }
 
 export interface MultiSeriesLine {

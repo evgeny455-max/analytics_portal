@@ -2,12 +2,13 @@
 
 Сервис ежедневной аналитики товаров интернет-магазинов: цены, скидки,
 наличие, рейтинг, отзывы, история и сводки по периодам.
-Первый пилот — **Tasty Coffee** (`https://shop.tastycoffee.ru`).
+Пилотные магазины: **Tasty Coffee** (`https://shop.tastycoffee.ru`),
+**Torrefacto** (`https://torrefacto.ru`) и **Мойчай** (`https://moychay.ru`).
 
 Стек: **Cloudflare Workers + Static Assets** (Next.js 15 App Router через
 `@opennextjs/cloudflare`), Cloudflare D1 (SQLite), отдельный Worker с Cron
 Triggers для rollup, GitHub Actions для ежедневного парсинга.
-Выполнены **этапы 1–4**.
+Выполнены **этапы 1–5**.
 
 ## Структура
 
@@ -26,7 +27,8 @@ apps/
 packages/
   shared/               zod-контракты, теги, периоды
   db/                   migrations + rollup-логика (executor, day/period, freshness)
-  parsers/              tastycoffee (NUXT_DATA + JSON-LD + cheerio)
+  parsers/              tastycoffee (NUXT_DATA + JSON-LD), torrefacto (microdata),
+                        moychay (Inertia.js + числовые остатки)
 data/legal/             открытое досье юрлица (обновляется скриптом)
 scripts/
   parse-tastycoffee.ts
@@ -67,6 +69,8 @@ pnpm web:preview                    # http://localhost:8787
 ```bash
 # данные
 pnpm ingest --file out/classic-coffee.json --token dev-ingest-token
+pnpm ingest --shop torrefacto --limit 5 --token dev-ingest-token
+pnpm ingest --shop moychay --limit 5 --token dev-ingest-token
 
 # свертка локальной D1 (обязательна после изменения rollup)
 pnpm rollup --from 2026-12-05 --to 2026-12-06
@@ -95,8 +99,14 @@ Bearer-токеном, health не содержит чувствительных
 **Уровень A** (`day`): сырые снимки дня → метрики по scope
 (`shop`, `category`, `brand`, `region`, `caffeine`, `roast`, `processing`)
 и по пулу наличия (`stock_filter`: `all` / `in_stock` / `out_of_stock`):
-`avg/min/max_price`, `in_stock_pct`, `discount_sku_pct`, `avg_rating`,
-`reviews_total`.
+`avg/min/max_price`, `avg_price_per_kg`, `in_stock_pct`, `discount_sku_pct`,
+`avg_rating`, `reviews_total`, `sales_estimate`, `sales_gmv_estimate`.
+
+- `reviews_total` считается по уникальным `(shop_id, external_id)` через
+  `MAX(reviews_count)` — отзывы не дублируются между фасовками.
+- `avg_price_per_kg = AVG(price * 1000 / weight_g)` для весовых SKU.
+- `sales_estimate` / `sales_gmv_estimate` — реальный расход числовых остатков
+  (Мойчай) и его рублевая оценка; движение пишется один раз на external_id.
 
 - `region`, `caffeine`, `roast`, `processing` строятся из JSON
   `products.attributes` (миграции 0003–0004), только кофе.
@@ -122,12 +132,14 @@ Cron-воркер (`apps/worker`):
   обжарка / способ обработки), значение, пул наличия
   (**Все / В наличии / Out of stock**), период (день / месяц / квартал / год)
   и конкретная дата/период.
-- **KPI (2 × 4):** SKU, наличие, средняя цена, доля и глубина скидок,
-  рейтинг, прирост отзывов, модельный GMV-коридор
-  `reviews_delta × 50…85 ед. × средняя цена` с пометкой «модель», период.
-- **Графики Recharts:** цена + доля скидок; наличие + активные SKU;
-  отзывы + рейтинг; GMV-коридор «От — До»; мультилинейный график динамики
-  по всем значениям разреза (топ-8 регионов) с переключателем метрики.
+- **KPI (2 × 4):** SKU, наличие, средняя цена и **цена за 1 кг**, доля и
+  глубина скидок, рейтинг, прирост отзывов, GMV (для Мойчая — точные продажи
+  по остаткам `sales_gmv_estimate`, иначе модель
+  `reviews_delta × 50…85 ед. × средняя цена`), период.
+- **Графики Recharts:** цена + цена за 1 кг + скидки; наличие + активные SKU;
+  отзывы + рейтинг; GMV-коридор «От — До» или реальные продажи по остаткам;
+  мультилинейный график динамики по всем значениям разреза (топ-8 регионов)
+  с переключателем метрики, включая цену за 1 кг.
 - **TanStack Table:** серверные поиск/фильтры (категория, наличие, тег,
   Q-грейдер, обжарка, обработка, регион), сортировка и пагинация
   с выбором 10 / 20 / 50 / 100 строк (по умолчанию 10).
@@ -150,7 +162,8 @@ Cron-воркер (`apps/worker`):
 |---|---|
 | `pnpm parse:tastycoffee --limit N` | Парсинг N карточек в JSON |
 | `pnpm ingest --file <json>` | Отправить JSON в `/api/ingest` |
-| `pnpm ingest --limit N` / `--all` | Парсить и отправить / полный прогон |
+| `pnpm ingest --shop <slug> --limit N` | Парсить магазин (tastycoffee / torrefacto / moychay) |
+| `pnpm ingest --shop <slug> --all` | Полный прогон магазина |
 | `pnpm rollup --from ... --to ...` | Rollup/backfill локальной D1 |
 | `pnpm legal:update[:remote]` | Обновить досье юрлица из `data/legal` |
 | `pnpm worker:dev` | Cron-воркер на общей локальной D1 |
@@ -167,8 +180,9 @@ Cron-воркер (`apps/worker`):
 2. ✅ Pages + `/api/ingest` + CLI + e2e (идемпотентность, SCD-2, делистинг).
 3. ✅ Cron-воркер (rollup/freshness/diff-stock), CLI rollup, GitHub Actions.
 4. ✅ Миграция на OpenNext/Workers, BI-дашборд, срез `processing`,
-   `stock_filter` (all / in_stock / out_of_stock), досье юрлица,
-   временный мастер-пароль.
-5. Анонимный Access Token, публичный SEO-фронтенд, Passkeys.
+   `stock_filter`, досье юрлица, мастер-пароль.
+5. ✅ Torrefacto и Мойчай, дедупликация отзывов по external_id,
+   цена за 1 кг, реальные продажи по остаткам.
+6. Анонимный Access Token, публичный SEO-фронтенд, Passkeys.
 
 Деплой: `docs/deploy.md`. Данные парсера: `docs/parsers/tastycoffee.md`.

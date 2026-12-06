@@ -42,7 +42,7 @@ function EntityCard({ entity }: { entity: LegalEntity }) {
           <dd className="font-medium tabular-nums">{entity.inn}</dd>
         </div>
         <div>
-          <dt className="text-muted-foreground">ОГРН</dt>
+          <dt className="text-muted-foreground">ОГРН/ОГРНИП</dt>
           <dd className="font-medium tabular-nums">{entity.ogrn}</dd>
         </div>
         <div>

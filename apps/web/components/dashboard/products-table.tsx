@@ -113,7 +113,12 @@ function buildColumns(shopSlug: string): ColumnDef<ProductListItem>[] {
             </div>
           ) : null}
           {product.weightG ? (
-            <div className="text-[11px] text-muted-foreground">{product.weightG} г</div>
+            <div className="text-[11px] text-muted-foreground">
+              {product.weightG} г
+              {product.price != null
+                ? ` · ~${formatMoney((product.price * 1000) / product.weightG)}/кг`
+                : ""}
+            </div>
           ) : null}
         </div>
       );

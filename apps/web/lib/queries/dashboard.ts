@@ -226,8 +226,9 @@ async function fetchSeries(
 ): Promise<SeriesPoint[]> {
   const result = await db
     .prepare(
-      `SELECT period_key, avg_price, discount_sku_pct, in_stock_pct,
-              reviews_total, reviews_delta, product_count, avg_rating
+      `SELECT period_key, avg_price, avg_price_per_kg, discount_sku_pct, in_stock_pct,
+              reviews_total, reviews_delta, product_count, avg_rating,
+              sales_estimate, sales_gmv_estimate
          FROM aggregated_metrics
         WHERE scope_type = ? AND scope_ref = ? AND stock_filter = ?
           AND period_type = ? AND period_key <= ?
@@ -238,12 +239,15 @@ async function fetchSeries(
     .all<{
       period_key: string;
       avg_price: number | null;
+      avg_price_per_kg: number | null;
       discount_sku_pct: number | null;
       in_stock_pct: number | null;
       reviews_total: number | null;
       reviews_delta: number | null;
       product_count: number;
       avg_rating: number | null;
+      sales_estimate: number | null;
+      sales_gmv_estimate: number | null;
     }>();
 
   const rows = (result.results ?? []).reverse();
@@ -256,9 +260,13 @@ async function fetchSeries(
       previous && num(row.reviews_total) != null && num(previous.reviews_total) != null
         ? (num(row.reviews_total) as number) - (num(previous.reviews_total) as number)
         : null;
+    const salesEstimate = num(row.sales_estimate);
+    const salesGmv = num(row.sales_gmv_estimate);
+    const avgPricePerKg = num(row.avg_price_per_kg);
     points.push({
       periodKey: row.period_key,
       avgPrice: num(row.avg_price),
+      avgPricePerKg,
       discountSkuPct: num(row.discount_sku_pct),
       discountDepthPct: null,
       inStockPct: num(row.in_stock_pct),
@@ -266,6 +274,8 @@ async function fetchSeries(
       reviewsDelta: rawDelta != null && rawDelta !== 0 ? rawDelta : derivedDelta,
       productCount: Number(row.product_count ?? 0),
       avgRating: num(row.avg_rating),
+      salesEstimate,
+      salesGmv: salesGmv != null && salesGmv > 0 ? salesGmv : null,
     });
   }
   return points;
@@ -275,12 +285,15 @@ interface MultiSeriesRow {
   scope_ref: string;
   period_key: string;
   avg_price: number | null;
+  avg_price_per_kg: number | null;
   in_stock_pct: number | null;
   discount_sku_pct: number | null;
   avg_rating: number | null;
   reviews_delta: number | null;
   reviews_total: number | null;
   product_count: number;
+  sales_estimate: number | null;
+  sales_gmv_estimate: number | null;
 }
 
 async function fetchMultiSeries(
@@ -322,8 +335,9 @@ async function fetchMultiSeries(
   const placeholders = refs.map(() => "?").join(", ");
   const seriesResult = await db
     .prepare(
-      `SELECT scope_ref, period_key, avg_price, in_stock_pct, discount_sku_pct,
-              avg_rating, reviews_delta, reviews_total, product_count
+      `SELECT scope_ref, period_key, avg_price, avg_price_per_kg, in_stock_pct, discount_sku_pct,
+              avg_rating, reviews_delta, reviews_total, product_count,
+              sales_estimate, sales_gmv_estimate
          FROM aggregated_metrics
         WHERE scope_type = ? AND stock_filter = ? AND period_type = ?
           AND period_key <= ?
@@ -357,12 +371,15 @@ async function fetchMultiSeries(
         return {
           periodKey: key,
           avgPrice: null,
+          avgPricePerKg: null,
           inStockPct: null,
           discountSkuPct: null,
           avgRating: null,
           reviewsDelta: null,
           reviewsTotal: null,
           productCount: 0,
+          salesEstimate: null,
+          salesGmv: null,
         };
       }
       const previousKey = index > 0 ? periods[index - 1] : null;
@@ -375,12 +392,15 @@ async function fetchMultiSeries(
       return {
         periodKey: key,
         avgPrice: num(row.avg_price),
+        avgPricePerKg: num(row.avg_price_per_kg),
         inStockPct: num(row.in_stock_pct),
         discountSkuPct: num(row.discount_sku_pct),
         avgRating: num(row.avg_rating),
         reviewsDelta: rawDelta != null && rawDelta !== 0 ? rawDelta : derivedDelta,
         reviewsTotal: num(row.reviews_total),
         productCount: Number(row.product_count ?? 0),
+        salesEstimate: num(row.sales_estimate),
+        salesGmv: num(row.sales_gmv_estimate),
       };
     });
     return {
@@ -410,6 +430,9 @@ function buildKpi(
         : reportedDelta;
 
   const avgPrice = num(row?.avg_price);
+  const avgPricePerKg = num(row?.avg_price_per_kg);
+  const salesEstimate = num(row?.sales_estimate);
+  const salesGmvEstimate = num(row?.sales_gmv_estimate);
   const delta = reviewsDelta != null && reviewsDelta > 0 ? reviewsDelta : null;
   return {
     scopeType: row?.scope_type ?? "shop",
@@ -419,6 +442,7 @@ function buildKpi(
     productCount: Number(row?.product_count ?? 0),
     inStockPct: num(row?.in_stock_pct),
     avgPrice,
+    avgPricePerKg,
     priceChangePct: num(row?.price_change_pct),
     discountSkuPct: num(row?.discount_sku_pct),
     discountDepthPct,
@@ -428,6 +452,8 @@ function buildKpi(
     reviewsDelta,
     gmvLow: delta != null && avgPrice != null ? delta * 50 * avgPrice : null,
     gmvHigh: delta != null && avgPrice != null ? delta * 85 * avgPrice : null,
+    salesEstimate,
+    salesGmv: salesGmvEstimate != null && salesGmvEstimate > 0 ? salesGmvEstimate : null,
   };
 }
 

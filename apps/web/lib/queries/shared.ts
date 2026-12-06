@@ -22,7 +22,7 @@ function toOptions(map: Map<string, { label: string; count: number }>): SliceOpt
 export async function listShops(db: D1Database = getDb()): Promise<ShopRow[]> {
   const result = await db
     .prepare(
-      `SELECT id, slug, name, base_url, legal_info
+      `SELECT id, slug, name, base_url, legal_info, has_stock_data
          FROM shops
         WHERE is_active = 1
         ORDER BY name`,
@@ -34,7 +34,7 @@ export async function listShops(db: D1Database = getDb()): Promise<ShopRow[]> {
 export async function getShop(slug: string, db: D1Database = getDb()): Promise<ShopRow | null> {
   const row = await db
     .prepare(
-      `SELECT id, slug, name, base_url, legal_info
+      `SELECT id, slug, name, base_url, legal_info, has_stock_data
          FROM shops
         WHERE slug = ? AND is_active = 1
         LIMIT 1`,

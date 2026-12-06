@@ -1,27 +1,44 @@
-name: Ingest Tasty Coffee
+name: Ingest shops
 
 on:
   schedule:
-    # 23:00 UTC = 02:00 MSK (ночной сбор)
+    # 23:00 UTC = 02:00 MSK (ночной сбор всех магазинов)
     - cron: "0 23 * * *"
   workflow_dispatch:
     inputs:
+      shop:
+        description: "Магазин"
+        type: choice
+        required: true
+        default: all
+        options:
+          - all
+          - tastycoffee
+          - torrefacto
+          - moychay
       limit:
-        description: "Сколько карточек обработать (пусто = полный прогон)"
+        description: "Сколько карточек на магазин (пусто = полный прогон)"
         required: false
         default: ""
 
 permissions:
   contents: read
 
-concurrency:
-  group: ingest-tastycoffee
-  cancel-in-progress: false
-
 jobs:
   ingest:
+    strategy:
+      fail-fast: false
+      matrix:
+        shop:
+          - tastycoffee
+          - torrefacto
+          - moychay
+    if: github.event.inputs.shop == '' || github.event.inputs.shop == 'all' || github.event.inputs.shop == matrix.shop
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
+    concurrency:
+      group: ingest-${{ matrix.shop }}
+      cancel-in-progress: false
 
     steps:
       - name: Checkout
@@ -41,14 +58,15 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Ingest
+      - name: Ingest ${{ matrix.shop }}
         env:
           INGEST_URL: ${{ secrets.INGEST_URL }}
           INGEST_TOKEN: ${{ secrets.INGEST_TOKEN }}
           # Опционально: HTTP/SOCKS-прокси, если IP GitHub блокируются магазином
           PROXY_URL: ${{ secrets.PROXY_URL }}
-          # Аудит M1: ввод workflow_dispatch — только через env (не в shell)
+          # Ввод workflow_dispatch — только через env (не в shell)
           LIMIT_INPUT: ${{ github.event.inputs.limit }}
+          SHOP: ${{ matrix.shop }}
         run: |
           set -euo pipefail
           if [ -z "${INGEST_URL}" ] || [ -z "${INGEST_TOKEN}" ]; then
@@ -56,11 +74,12 @@ jobs:
             exit 1
           fi
 
-          # Чанки по 250 — запас по CPU-лимиту Cloudflare Workers и размеру batch
-          if [ -n "$LIMIT_INPUT" ]; then
-            echo "Тестовый прогон: limit=$LIMIT_INPUT (без делистинга)"
-            pnpm ingest --endpoint "$INGEST_URL" --token "$INGEST_TOKEN" --chunk-size 250 --limit "$LIMIT_INPUT"
+          if [ -n "${LIMIT_INPUT}" ]; then
+            echo "Тестовый прогон: shop=${SHOP}, limit=${LIMIT_INPUT} (без делистинга)"
+            pnpm ingest --shop "${SHOP}" --endpoint "${INGEST_URL}" --token "${INGEST_TOKEN}" \
+              --chunk-size 250 --limit "${LIMIT_INPUT}"
           else
-            echo "Полный прогон (full-run, разрешает делистинг)"
-            pnpm ingest --endpoint "$INGEST_URL" --token "$INGEST_TOKEN" --chunk-size 250 --all
+            echo "Полный прогон: shop=${SHOP} (full-run, разрешает делистинг)"
+            pnpm ingest --shop "${SHOP}" --endpoint "${INGEST_URL}" --token "${INGEST_TOKEN}" \
+              --chunk-size 250 --all
           fi

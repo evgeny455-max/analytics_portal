@@ -17,11 +17,12 @@ import {
   PoliteFetcher,
 } from "@analytics/parsers";
 
-const SHOP = "tastycoffee";
+const DEFAULT_SHOP = "tastycoffee";
 const DEFAULT_ENDPOINT = process.env.INGEST_ENDPOINT ?? "http://localhost:8788/api/ingest";
 
 interface Args {
   file?: string;
+  shop: string;
   endpoint: string;
   token?: string;
   chunkSize: number;
@@ -40,9 +41,10 @@ function usage(): void {
 
 Использование:
   pnpm ingest --file <json> [опции]
-  pnpm ingest --all [опции]
+  pnpm ingest --shop <slug> --all [опции]
 
 Опции:
+  --shop <slug>        Магазин: tastycoffee | torrefacto | moychay (${DEFAULT_SHOP})
   --file <path>        Готовый JSON (Payload из parse:tastycoffee или массив записей)
   --endpoint <url>     URL эндпоинта (по умолчанию ${DEFAULT_ENDPOINT})
   --token <token>      Bearer-токен (по умолчанию env INGEST_TOKEN)
@@ -59,13 +61,14 @@ function usage(): void {
 
 Примеры:
   pnpm ingest --file out/classic-coffee.json --token dev-ingest-token
-  pnpm ingest --limit 20 --token dev-ingest-token
-  pnpm ingest --all --token $env:INGEST_TOKEN
+  pnpm ingest --shop torrefacto --limit 20 --token dev-ingest-token
+  pnpm ingest --shop moychay --all --token $env:INGEST_TOKEN
 `);
 }
 
 function parseArgs(argv: string[]): Args {
   const args: Args = {
+    shop: DEFAULT_SHOP,
     endpoint: DEFAULT_ENDPOINT,
     chunkSize: 500,
     dryRun: false,
@@ -87,6 +90,12 @@ function parseArgs(argv: string[]): Args {
 
     switch (flag) {
       case "--":
+        break;
+      case "--shop":
+        args.shop = nextValue().trim();
+        if (!/^[a-z0-9_-]+$/.test(args.shop)) {
+          throw new Error(`Некорректный --shop: ${args.shop}`);
+        }
         break;
       case "--file":
         args.file = nextValue();
@@ -222,7 +231,7 @@ async function parseFromSite(args: Args): Promise<{ records: ProductRecord[]; me
     proxyUrl: process.env.PROXY_URL,
     log: args.debug ? (message) => console.error(`[fetch] ${message}`) : undefined,
   });
-  const parser = createParser(SHOP, fetcher);
+  const parser = createParser(args.shop, fetcher);
 
   let urls = args.urls;
   let discoveredCount = 0;
@@ -393,7 +402,7 @@ async function main(): Promise<void> {
 
   for (const [index, chunkRecords] of chunks.entries()) {
     const payload: IngestPayload = {
-      shop: SHOP,
+      shop: args.shop,
       collected_at: meta.collectedAt,
       source: meta.source,
       full: meta.full,

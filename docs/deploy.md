@@ -29,8 +29,9 @@ wrangler d1 create analytics-db
 - `apps/web/wrangler.toml` → `[[d1_databases]].database_id`
 - `apps/worker/wrangler.toml` → `[[d1_databases]].database_id`
 
-Применить все миграции (включая `0004_processing_and_legal.sql` и
-`0005_stock_filter.sql`):
+Применить все миграции (включая `0004_processing_and_legal.sql`,
+`0005_stock_filter.sql`, `0006_multi_shop_and_per_kg.sql` и
+`0007_sales_gmv_estimate.sql`):
 
 ```bash
 pnpm db:migrate:remote
@@ -121,9 +122,9 @@ Cron Triggers задеплоятся вместе с воркером:
 - `0 1 * * *` — ежедневно 04:00 MSK: freshness, diff-stock, rollup day + month;
 - `0 2 * * SUN` — воскресенье 05:00 MSK: rollup quarter/year.
 
-> После миграций `0004` / `0005` воркер нужно передеплоить: в нём появились
-> срез `processing` и пулы `stock_filter`, и cron будет пересчитывать новые
-> строки.
+> После миграций `0004`–`0007` воркер нужно передеплоить: в нём появились
+> срез `processing`, пулы `stock_filter`, цена за 1 кг, дедупликация отзывов
+> по `external_id` и реальные продажи по остаткам.
 
 Логи:
 
@@ -154,9 +155,10 @@ curl "http://127.0.0.1:8787/__scheduled?cron=0%202%20*%20*%20SUN"  # weekly
 Workflow: `.github/workflows/ingest.yml`.
 
 - Расписание: `0 23 * * *` UTC = **02:00 MSK**.
-- Ручной запуск: **Actions → Ingest Tasty Coffee → Run workflow**.
-  Поле `limit` — тестовый прогон (например, `5`); пусто = полный прогон
-  с правом делистинга.
+- Matrix по магазинам: `tastycoffee`, `torrefacto`, `moychay`.
+- Ручной запуск: **Actions → Ingest shops → Run workflow**.
+  Поле `shop` — `all` или один магазин; `limit` — тестовый прогон
+  (например, `5`); пусто = полный прогон с правом делистинга.
 
 ## 6. Проверка после деплоя
 
@@ -213,9 +215,9 @@ npx wrangler dev --remote --test-scheduled --port 8789
 curl "http://127.0.0.1:8789/__scheduled?cron=0%201%20*%20*%20*"
 ```
 
-Либо дождаться ближайшего cron (04:00 MSK). После миграции `0005`
+Либо дождаться ближайшего cron (04:00 MSK). После миграций `0005`–`0007`
 пересчитайте и quarter/year (weekly handler), иначе для них не будет
-пулов `in_stock` / `out_of_stock`:
+пулов `in_stock` / `out_of_stock`, цены за 1 кг и sales_gmv_estimate:
 
 ```bash
 curl "http://127.0.0.1:8789/__scheduled?cron=0%202%20*%20*%20SUN"
@@ -223,7 +225,8 @@ curl "http://127.0.0.1:8789/__scheduled?cron=0%202%20*%20*%20SUN"
 
 Для ручного SQL-бэкфилла используйте `wrangler d1 execute --remote`.
 
-Досье юрлица хранится в `data/legal/tastycoffee.json`:
+Досье юрлица хранится в `data/legal/<slug>.json`
+(`tastycoffee`, `torrefacto`, `moychay`):
 
 ```bash
 pnpm legal:update            # локальная D1

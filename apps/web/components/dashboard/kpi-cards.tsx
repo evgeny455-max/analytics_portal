@@ -65,7 +65,10 @@ export function KpiCards({ kpi }: { kpi: KpiSummary }) {
         </CardHeader>
         <CardContent>
           <div className="text-2xl font-semibold">{formatMoney(kpi.avgPrice)}</div>
-          <p className="mt-1 text-xs">
+          <p className="mt-1 text-xs text-muted-foreground">
+            за 1 кг: <span className="font-medium text-foreground">{formatMoney(kpi.avgPricePerKg)}</span>
+          </p>
+          <p className="mt-0.5 text-xs">
             <Delta value={kpi.priceChangePct} suffix="%" /> к прошлому периоду
           </p>
         </CardContent>
@@ -120,19 +123,36 @@ export function KpiCards({ kpi }: { kpi: KpiSummary }) {
       <Card>
         <CardHeader className="flex-row items-start justify-between space-y-0 pb-2">
           <CardTitle className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            GMV — модельный коридор
+            {kpi.salesEstimate != null && kpi.salesEstimate > 0
+              ? "GMV по остаткам"
+              : "GMV — модельный коридор"}
           </CardTitle>
-          <Badge variant="warning">модель</Badge>
+          <Badge variant={kpi.salesEstimate != null && kpi.salesEstimate > 0 ? "success" : "warning"}>
+            {kpi.salesEstimate != null && kpi.salesEstimate > 0 ? "остатки" : "модель"}
+          </Badge>
         </CardHeader>
         <CardContent>
-          <div className="text-lg font-semibold leading-tight">
-            {kpi.gmvLow == null || kpi.gmvHigh == null
-              ? "—"
-              : `${formatCompactMoney(kpi.gmvLow)} — ${formatCompactMoney(kpi.gmvHigh)}`}
-          </div>
-          <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-            reviews_delta × 50…85 ед. × ср. цену. Не фактическая выручка.
-          </p>
+          {kpi.salesEstimate != null && kpi.salesEstimate > 0 ? (
+            <>
+              <div className="text-lg font-semibold leading-tight">
+                {formatCompactMoney(kpi.salesGmv)}
+              </div>
+              <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                расход по остаткам: {formatNumber(kpi.salesEstimate)} ед. Реальные продажи, не модель.
+              </p>
+            </>
+          ) : (
+            <>
+              <div className="text-lg font-semibold leading-tight">
+                {kpi.gmvLow == null || kpi.gmvHigh == null
+                  ? "—"
+                  : `${formatCompactMoney(kpi.gmvLow)} — ${formatCompactMoney(kpi.gmvHigh)}`}
+              </div>
+              <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                reviews_delta × 50…85 ед. × ср. цену. Не фактическая выручка.
+              </p>
+            </>
+          )}
         </CardContent>
       </Card>
 

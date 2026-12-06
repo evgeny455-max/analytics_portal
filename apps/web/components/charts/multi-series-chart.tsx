@@ -24,6 +24,7 @@ import { EmptyChart } from "./price-discount-chart";
 
 type Metric =
   | "avgPrice"
+  | "avgPricePerKg"
   | "inStockPct"
   | "discountSkuPct"
   | "avgRating"
@@ -32,6 +33,7 @@ type Metric =
 
 const METRICS: Array<{ key: Metric; label: string }> = [
   { key: "avgPrice", label: "Средняя цена" },
+  { key: "avgPricePerKg", label: "Цена за 1 кг" },
   { key: "inStockPct", label: "Доля наличия" },
   { key: "discountSkuPct", label: "Доля скидок" },
   { key: "avgRating", label: "Рейтинг" },
@@ -50,9 +52,16 @@ const COLORS = [
   "#ea580c",
 ];
 
-function metricValue(metric: Metric, point: MultiSeriesPoint | undefined): number | null {
+function metricValue(
+  metric: Metric,
+  point: MultiSeriesPoint | undefined,
+  realSales: boolean,
+): number | null {
   if (!point) return null;
   if (metric === "gmv") {
+    if (realSales && point.salesGmv != null && point.salesGmv > 0) {
+      return point.salesGmv;
+    }
     if (point.reviewsDelta == null || point.reviewsDelta <= 0 || point.avgPrice == null) return null;
     return point.reviewsDelta * 67.5 * point.avgPrice;
   }
@@ -61,20 +70,30 @@ function metricValue(metric: Metric, point: MultiSeriesPoint | undefined): numbe
 
 function formatMetricValue(metric: Metric, value: number | null): string {
   if (value == null) return "—";
-  if (metric === "avgPrice" || metric === "gmv") return formatMoney(value);
+  if (metric === "avgPrice" || metric === "avgPricePerKg" || metric === "gmv") {
+    return formatMoney(value);
+  }
   if (metric === "inStockPct" || metric === "discountSkuPct") return formatPercent(value);
   if (metric === "avgRating") return value.toFixed(2).replace(".", ",");
   return formatNumber(value);
 }
 
 function axisTick(metric: Metric, value: number): string {
-  if (metric === "avgPrice" || metric === "gmv") return formatCompactMoney(value);
+  if (metric === "avgPrice" || metric === "avgPricePerKg" || metric === "gmv") {
+    return formatCompactMoney(value);
+  }
   if (metric === "inStockPct" || metric === "discountSkuPct") return `${value}%`;
   if (metric === "avgRating") return value.toFixed(1);
   return formatNumber(value);
 }
 
-export function MultiSeriesChart({ data }: { data: MultiSeriesData }) {
+export function MultiSeriesChart({
+  data,
+  realSales = false,
+}: {
+  data: MultiSeriesData;
+  realSales?: boolean;
+}) {
   const [metric, setMetric] = useState<Metric>("avgPrice");
 
   const rows = useMemo(
@@ -84,11 +103,11 @@ export function MultiSeriesChart({ data }: { data: MultiSeriesData }) {
           label: formatPeriodKey(periodKey),
         };
         data.lines.forEach((line, lineIndex) => {
-          row[`s${lineIndex}`] = metricValue(metric, line.points[index]);
+          row[`s${lineIndex}`] = metricValue(metric, line.points[index], realSales);
         });
         return row;
       }),
-    [data, metric],
+    [data, metric, realSales],
   );
 
   if (data.lines.length === 0) {
@@ -126,7 +145,7 @@ export function MultiSeriesChart({ data }: { data: MultiSeriesData }) {
           <YAxis
             tick={{ fontSize: 11 }}
             tickFormatter={(value) => axisTick(metric, Number(value))}
-            width={metric === "avgPrice" || metric === "gmv" ? 76 : 52}
+            width={metric === "avgPrice" || metric === "avgPricePerKg" || metric === "gmv" ? 76 : 52}
           />
           <Tooltip
             formatter={(value, name) => [formatMetricValue(metric, Number(value)), name]}
@@ -150,7 +169,9 @@ export function MultiSeriesChart({ data }: { data: MultiSeriesData }) {
       </ResponsiveContainer>
       {metric === "gmv" ? (
         <p className="mt-2 text-[11px] text-muted-foreground">
-          GMV на графике — середина коридора: reviews_delta × 67,5 ед. × средняя цена.
+          {realSales
+            ? "GMV по остаткам: sales_gmv_estimate из падения числовых остатков; при отсутствии остатков — модель по отзывам."
+            : "GMV на графике — середина коридора: reviews_delta × 67,5 ед. × средняя цена."}
         </p>
       ) : null}
     </div>

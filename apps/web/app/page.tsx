@@ -76,7 +76,7 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-2xl font-bold tracking-tight">Analytics Portal</h1>
-            <Badge variant="secondary">BI · этап 4</Badge>
+            <Badge variant="secondary">BI · этап 5</Badge>
             <Badge variant="outline">закрытая обкатка</Badge>
           </div>
           <p className="mt-1 max-w-3xl text-sm text-muted-foreground">
@@ -157,11 +157,16 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
           <CardHeader>
             <CardTitle>Модельный GMV</CardTitle>
             <CardDescription>
-              Коридор «От — До»: reviews_delta × 50…85 ед. × средняя цена среза.
+              {dashboard.shop.has_stock_data
+                ? "Для магазина с числовыми остатками — точный GMV по расходу остатков; иначе модельный коридор по отзывам."
+                : "Коридор «От — До»: reviews_delta × 50…85 ед. × средняя цена среза."}
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <GmvChart data={dashboard.series} />
+            <GmvChart
+              data={dashboard.series}
+              realSales={Boolean(dashboard.shop.has_stock_data)}
+            />
           </CardContent>
         </Card>
       </section>
@@ -180,7 +185,10 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <MultiSeriesChart data={dashboard.multiSeries} />
+          <MultiSeriesChart
+            data={dashboard.multiSeries}
+            realSales={Boolean(dashboard.shop.has_stock_data)}
+          />
         </CardContent>
       </Card>
 

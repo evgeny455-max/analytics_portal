@@ -39,7 +39,9 @@ export function PriceDiscountChart({ data }: { data: SeriesPoint[] }) {
         />
         <Tooltip
           formatter={(value, name) =>
-            name === "Средняя цена" ? formatMoney(Number(value)) : formatPercent(Number(value))
+            name === "Средняя цена" || name === "Цена за 1 кг"
+              ? formatMoney(Number(value))
+              : formatPercent(Number(value))
           }
           labelStyle={{ fontSize: 12 }}
         />
@@ -51,6 +53,17 @@ export function PriceDiscountChart({ data }: { data: SeriesPoint[] }) {
           name="Средняя цена"
           stroke="hsl(var(--primary))"
           strokeWidth={2}
+          dot={showDots ? { r: 2 } : false}
+          connectNulls
+        />
+        <Line
+          yAxisId="price"
+          type="monotone"
+          dataKey="avgPricePerKg"
+          name="Цена за 1 кг"
+          stroke="#2563eb"
+          strokeWidth={1.5}
+          strokeDasharray="2 4"
           dot={showDots ? { r: 2 } : false}
           connectNulls
         />

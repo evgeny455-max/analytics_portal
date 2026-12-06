@@ -20,6 +20,7 @@ interface MetricRow {
   stockFilter: StockFilter;
   productCount: number;
   avgPrice: number | null;
+  avgPricePerKg: number | null;
   minPrice: number | null;
   maxPrice: number | null;
   priceStart: number | null;
@@ -34,16 +35,17 @@ interface MetricRow {
   reviewsTotal: number | null;
   reviewsDelta: number | null;
   salesEstimate: number | null;
+  salesGmvEstimate: number | null;
 }
 
 const INSERT_SQL = `INSERT INTO aggregated_metrics (
   scope_type, scope_ref, stock_filter, period_type, period_key,
-  product_count, avg_price, min_price, max_price,
+  product_count, avg_price, avg_price_per_kg, min_price, max_price,
   price_start, price_end, price_change_pct,
   in_stock_pct, discount_sku_pct,
   avg_rating, rating_start, rating_end, rating_delta,
-  reviews_total, reviews_delta, sales_estimate
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+  reviews_total, reviews_delta, sales_estimate, sales_gmv_estimate
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
 function num(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -62,6 +64,7 @@ function metricParams(row: MetricRow, periodType: AggregatedPeriodType, key: str
     key,
     row.productCount,
     row.avgPrice,
+    row.avgPricePerKg,
     row.minPrice,
     row.maxPrice,
     row.priceStart,
@@ -76,6 +79,7 @@ function metricParams(row: MetricRow, periodType: AggregatedPeriodType, key: str
     row.reviewsTotal,
     row.reviewsDelta,
     row.salesEstimate,
+    row.salesGmvEstimate,
   ];
 }
 
@@ -147,12 +151,15 @@ interface DayScopeRow {
   scope_ref: string;
   product_count: number;
   avg_price: number | null;
+  avg_price_per_kg: number | null;
   min_price: number | null;
   max_price: number | null;
   in_stock_pct: number | null;
   discount_sku_pct: number | null;
   avg_rating: number | null;
   reviews_total: number | null;
+  sales_estimate: number | null;
+  sales_gmv_estimate: number | null;
 }
 
 async function fetchDayScope(
@@ -173,12 +180,19 @@ async function fetchDayScope(
   const aggregates = `
        COUNT(DISTINCT b.product_id) AS product_count,
        AVG(b.price) AS avg_price,
+       AVG(CASE WHEN b.weight_g > 0 THEN b.price * 1000.0 / b.weight_g END) AS avg_price_per_kg,
        MIN(b.price) AS min_price,
        MAX(b.price) AS max_price,
        AVG(b.in_stock) * 100.0 AS in_stock_pct,
        AVG(CASE WHEN b.old_price IS NOT NULL AND b.old_price > b.price THEN 1.0 ELSE 0.0 END) * 100.0 AS discount_sku_pct,
        AVG(b.rating) AS avg_rating,
-       COALESCE(SUM(b.reviews_count), 0) AS reviews_total`;
+       COALESCE(SUM(b.sold_qty), 0) AS sales_estimate,
+       COALESCE(SUM(b.sold_gmv), 0) AS sales_gmv_estimate`;
+
+  const reviewsTotal = (condition: string): string =>
+    `(SELECT COALESCE(SUM(r.reviews_count), 0)
+        FROM reviews r
+       WHERE ${condition}) AS reviews_total`;
 
   const roastRaw = `lower(json_extract(p.attributes, '$."Степень обжарки"'))`;
   const processingRaw = `json_extract(p.attributes, '$."Способ обработки"')`;
@@ -205,10 +219,10 @@ async function fetchDayScope(
          )
        END`;
 
-  const baseCte = `WITH base AS (
+  const baseCte = `WITH base_raw AS (
        SELECT
          ds.product_id, ds.price, ds.old_price, ds.in_stock, ds.rating, ds.reviews_count,
-         p.shop_id, p.category_id, p.brand,
+         p.shop_id, p.external_id, p.category_id, p.brand, p.weight_g,
          CASE WHEN json_valid(p.attributes) THEN
            COALESCE(
              json_extract(p.attributes, '$."Регион (норм.)"'),
@@ -239,6 +253,26 @@ async function fetchDayScope(
            )
          END AS roast_norm,
          ${processingNorm} AS processing_norm,
+         COALESCE((
+           SELECT -SUM(sm.quantity)
+             FROM stock_movements sm
+            WHERE sm.product_id = p.id
+              AND sm.date = ds.date
+              AND sm.quantity < 0
+         ), 0) AS sold_qty,
+         COALESCE((
+           SELECT SUM(
+             -sm.quantity *
+             CASE
+               WHEN p.weight_g > 0 THEN ds.price * 1.0 / p.weight_g
+               ELSE ds.price
+             END
+           )
+             FROM stock_movements sm
+            WHERE sm.product_id = p.id
+              AND sm.date = ds.date
+              AND sm.quantity < 0
+         ), 0) AS sold_gmv,
          EXISTS (
            SELECT 1 FROM product_tags t
             WHERE t.product_id = p.id AND t.tag = 'decaf'
@@ -246,51 +280,72 @@ async function fetchDayScope(
        FROM daily_snapshots ds
        JOIN products p ON p.id = ds.product_id
        WHERE ds.date = ?${stockCondition}
+     ),
+     base AS (
+       SELECT base_raw.*,
+         CASE
+           WHEN is_decaf = 1 OR caffeine_num < 0.2 THEN 'Decaf (<0.2%)'
+           WHEN caffeine_num < 1.15 THEN 'Низкий (до 1.15%)'
+           WHEN caffeine_num <= 1.4 THEN 'Средний (1.15–1.4%)'
+           WHEN caffeine_num > 1.4 THEN 'Высокий (>1.4%)'
+         END AS caffeine_bucket
+       FROM base_raw
+     ),
+     reviews AS (
+       SELECT
+         shop_id, external_id, category_id, brand, region_norm,
+         caffeine_bucket, roast_norm, processing_norm,
+         MAX(reviews_count) AS reviews_count
+       FROM base
+       GROUP BY
+         shop_id, external_id, category_id, brand, region_norm,
+         caffeine_bucket, roast_norm, processing_norm
      )`;
 
-  // Запрос 1 (5 terms): shop, category, brand, region, caffeine
+  // Запрос 1 (5 terms): shop, category, brand, region, caffeine.
+  // reviews_total — по уникальным external_id (MAX по фасовкам), а не SUM.
   const core = await executor.all<DayScopeRow>(
     `${baseCte}
-     SELECT 'shop' AS scope_type, CAST(b.shop_id AS TEXT) AS scope_ref,${aggregates}
+     SELECT 'shop' AS scope_type, CAST(b.shop_id AS TEXT) AS scope_ref,${aggregates},
+       ${reviewsTotal("r.shop_id = b.shop_id")}
        FROM base b GROUP BY b.shop_id
      UNION ALL
-     SELECT 'category', CAST(b.category_id AS TEXT),${aggregates}
+     SELECT 'category', CAST(b.category_id AS TEXT),${aggregates},
+       ${reviewsTotal("r.category_id = b.category_id")}
        FROM base b GROUP BY b.category_id
      UNION ALL
-     SELECT 'brand', b.brand,${aggregates}
+     SELECT 'brand', b.brand,${aggregates},
+       ${reviewsTotal("r.brand = b.brand")}
        FROM base b WHERE b.brand IS NOT NULL GROUP BY b.brand
      UNION ALL
-     SELECT 'region', b.region_norm,${aggregates}
+     SELECT 'region', b.region_norm,${aggregates},
+       ${reviewsTotal("r.region_norm = b.region_norm")}
        FROM base b
        JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
       WHERE b.region_norm IS NOT NULL AND b.region_norm <> ''
       GROUP BY b.region_norm
      UNION ALL
-     SELECT 'caffeine',
-       CASE
-         WHEN b.is_decaf = 1 THEN 'Decaf (<0.2%)'
-         WHEN b.caffeine_num < 0.2 THEN 'Decaf (<0.2%)'
-         WHEN b.caffeine_num < 1.15 THEN 'Низкий (до 1.15%)'
-         WHEN b.caffeine_num <= 1.4 THEN 'Средний (1.15–1.4%)'
-         ELSE 'Высокий (>1.4%)'
-       END,${aggregates}
+     SELECT 'caffeine', b.caffeine_bucket,${aggregates},
+       ${reviewsTotal("r.caffeine_bucket = b.caffeine_bucket")}
        FROM base b
        JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
-      WHERE b.is_decaf = 1 OR b.caffeine_num IS NOT NULL
-      GROUP BY 2`,
+      WHERE b.caffeine_bucket IS NOT NULL
+      GROUP BY b.caffeine_bucket`,
     [date],
   );
 
   // Запрос 2 (2 terms): roast + processing
   const roastAndProcessing = await executor.all<DayScopeRow>(
     `${baseCte}
-     SELECT 'roast' AS scope_type, b.roast_norm AS scope_ref,${aggregates}
+     SELECT 'roast' AS scope_type, b.roast_norm AS scope_ref,${aggregates},
+       ${reviewsTotal("r.roast_norm = b.roast_norm")}
        FROM base b
        JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
       WHERE b.roast_norm IS NOT NULL
       GROUP BY b.roast_norm
      UNION ALL
-     SELECT 'processing' AS scope_type, b.processing_norm AS scope_ref,${aggregates}
+     SELECT 'processing' AS scope_type, b.processing_norm AS scope_ref,${aggregates},
+       ${reviewsTotal("r.processing_norm = b.processing_norm")}
        FROM base b
        JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
       WHERE b.processing_norm IS NOT NULL AND b.processing_norm <> ''
@@ -325,6 +380,7 @@ export async function rollupDay(executor: SqlExecutor, date: string): Promise<nu
           stockFilter,
           productCount: Number(row.product_count ?? 0),
           avgPrice,
+          avgPricePerKg: round2(num(row.avg_price_per_kg)),
           minPrice: num(row.min_price),
           maxPrice: num(row.max_price),
           priceStart: avgPrice,
@@ -338,7 +394,8 @@ export async function rollupDay(executor: SqlExecutor, date: string): Promise<nu
           ratingDelta: 0,
           reviewsTotal: num(row.reviews_total),
           reviewsDelta: 0,
-          salesEstimate: 0,
+          salesEstimate: Math.round(num(row.sales_estimate) ?? 0),
+          salesGmvEstimate: Math.round(num(row.sales_gmv_estimate) ?? 0),
         };
       }),
     );
@@ -354,6 +411,7 @@ interface DayPeriodRow {
   period_key: string;
   product_count: number;
   avg_price: number | null;
+  avg_price_per_kg: number | null;
   min_price: number | null;
   max_price: number | null;
   in_stock_pct: number | null;
@@ -361,6 +419,7 @@ interface DayPeriodRow {
   avg_rating: number | null;
   reviews_total: number | null;
   sales_estimate: number | null;
+  sales_gmv_estimate: number | null;
 }
 
 function weightedAverage(
@@ -423,6 +482,7 @@ function computePeriodMetrics(rows: DayPeriodRow[]): MetricRow {
     stockFilter: first.stock_filter,
     productCount: Math.max(...rows.map((row) => Number(row.product_count ?? 0))),
     avgPrice,
+    avgPricePerKg: round2(weightedAverage(rows, (row) => row.avg_price_per_kg)),
     minPrice: extremum(rows, (row) => row.min_price, "min"),
     maxPrice: extremum(rows, (row) => row.max_price, "max"),
     priceStart,
@@ -437,6 +497,7 @@ function computePeriodMetrics(rows: DayPeriodRow[]): MetricRow {
     reviewsTotal,
     reviewsDelta,
     salesEstimate: rows.reduce((sum, row) => sum + (num(row.sales_estimate) ?? 0), 0),
+    salesGmvEstimate: rows.reduce((sum, row) => sum + (num(row.sales_gmv_estimate) ?? 0), 0),
   };
 }
 
@@ -450,8 +511,8 @@ export async function rollupPeriod(
   // Читаем только дневные сводки (не сырые снимки) — экономия чтений D1.
   const dayRows = await executor.all<DayPeriodRow>(
     `SELECT scope_type, scope_ref, stock_filter, period_key, product_count,
-            avg_price, min_price, max_price, in_stock_pct, discount_sku_pct,
-            avg_rating, reviews_total, sales_estimate
+            avg_price, avg_price_per_kg, min_price, max_price, in_stock_pct, discount_sku_pct,
+            avg_rating, reviews_total, sales_estimate, sales_gmv_estimate
        FROM aggregated_metrics
       WHERE period_type = 'day' AND period_key BETWEEN ? AND ?
       ORDER BY scope_type, scope_ref, stock_filter, period_key`,
@@ -524,8 +585,12 @@ export async function rollupRange(
 }
 
 /**
- * Движения остатков для оценки продаж (на будущее, когда появится stock).
+ * Движения остатков для реальных продаж (Мойчай: числовой stock).
  * Идемпотентно: пересчитывает движения за конкретную дату.
+ *
+ * У фасовок одного external_id (Мойчай) stock — общий остаток карточки,
+ * поэтому движение пишем только на representative SKU (MIN id), иначе
+ * один и тот же расход посчитался бы по каждой фасовке.
  */
 export async function diffStock(executor: SqlExecutor, date: string): Promise<number> {
   assertDateKey(date);
@@ -537,10 +602,18 @@ export async function diffStock(executor: SqlExecutor, date: string): Promise<nu
        JOIN daily_snapshots prev
          ON prev.product_id = curr.product_id
         AND prev.date = date(curr.date, '-1 day')
+       JOIN products p ON p.id = curr.product_id
       WHERE curr.date = ?
         AND curr.stock IS NOT NULL
         AND prev.stock IS NOT NULL
-        AND curr.stock <> prev.stock`,
+        AND curr.stock <> prev.stock
+        AND curr.product_id = (
+          SELECT MIN(p2.id)
+            FROM products p2
+           WHERE p2.shop_id = p.shop_id
+             AND p2.external_id = p.external_id
+             AND p2.is_current = 1
+        )`,
     [date],
   );
   return result.changes ?? 0;
