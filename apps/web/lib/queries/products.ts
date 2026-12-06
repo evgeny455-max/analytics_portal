@@ -87,6 +87,13 @@ function toNumber(value: string | null, fallback: number): number {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+const PAGE_SIZES = [10, 20, 50, 100] as const;
+
+function parsePageSize(value: string | undefined): number {
+  const parsed = Math.trunc(toNumber(value ?? null, 10));
+  return (PAGE_SIZES as readonly number[]).includes(parsed) ? parsed : 10;
+}
+
 export function parseProductListParams(
   searchParams: Record<string, string | string[] | undefined>,
 ): Omit<ProductListParams, "shopSlug"> {
@@ -106,7 +113,7 @@ export function parseProductListParams(
     sort: parseSort(single(searchParams.sort)),
     dir: parseDirection(single(searchParams.dir)),
     page,
-    pageSize: 40,
+    pageSize: parsePageSize(single(searchParams.page_size)),
   };
 }
 

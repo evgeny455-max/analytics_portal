@@ -29,7 +29,8 @@ wrangler d1 create analytics-db
 - `apps/web/wrangler.toml` → `[[d1_databases]].database_id`
 - `apps/worker/wrangler.toml` → `[[d1_databases]].database_id`
 
-Применить все миграции (включая `0004_processing_and_legal.sql`):
+Применить все миграции (включая `0004_processing_and_legal.sql` и
+`0005_stock_filter.sql`):
 
 ```bash
 pnpm db:migrate:remote
@@ -120,8 +121,9 @@ Cron Triggers задеплоятся вместе с воркером:
 - `0 1 * * *` — ежедневно 04:00 MSK: freshness, diff-stock, rollup day + month;
 - `0 2 * * SUN` — воскресенье 05:00 MSK: rollup quarter/year.
 
-> После миграции `0004` воркер нужно передеплоить: в нём появился срез
-> `processing`, и cron будет пересчитывать новые строки.
+> После миграций `0004` / `0005` воркер нужно передеплоить: в нём появились
+> срез `processing` и пулы `stock_filter`, и cron будет пересчитывать новые
+> строки.
 
 Логи:
 
@@ -183,7 +185,10 @@ pnpm db:query:remote --command "SELECT period_type, period_key, scope_type, COUN
 - `/api/health` не делает `COUNT(*)` (D1 тарифицирует их как rows read) и
   кэшируется на edge (`Cache-Control: max-age=60`).
 - Rollup day использует два compound SELECT (5 + 2 terms): D1 допускает
-  не более 5 terms в одном compound SELECT.
+  не более 5 terms в одном compound SELECT, и считает три пула наличия
+  (`all` / `in_stock` / `out_of_stock`).
+- GMV-коридор в дашборде: `reviews_delta × 50…85 ед. × avg_price` — модельная
+  оценка, не фактическая выручка.
 - Таблица товаров в дашборде читает страницу по 40 SKU; поиск/фильтры/сортировка
   выполняются на сервере, чтобы не отдавать все ~3000 карточек в RSC-пейлоаде.
 
@@ -208,8 +213,15 @@ npx wrangler dev --remote --test-scheduled --port 8789
 curl "http://127.0.0.1:8789/__scheduled?cron=0%201%20*%20*%20*"
 ```
 
-Либо дождаться ближайшего cron (04:00 MSK). Для ручного SQL-бэкфилла
-используйте `wrangler d1 execute --remote`.
+Либо дождаться ближайшего cron (04:00 MSK). После миграции `0005`
+пересчитайте и quarter/year (weekly handler), иначе для них не будет
+пулов `in_stock` / `out_of_stock`:
+
+```bash
+curl "http://127.0.0.1:8789/__scheduled?cron=0%202%20*%20*%20SUN"
+```
+
+Для ручного SQL-бэкфилла используйте `wrangler d1 execute --remote`.
 
 Досье юрлица хранится в `data/legal/tastycoffee.json`:
 

@@ -19,6 +19,15 @@ export const PERIOD_LABELS: Record<PeriodType, string> = {
   year: "Год",
 };
 
+export const STOCK_SCOPE_FILTERS = ["all", "in_stock", "out_of_stock"] as const;
+export type StockScopeFilter = (typeof STOCK_SCOPE_FILTERS)[number];
+
+export const STOCK_SCOPE_LABELS: Record<StockScopeFilter, string> = {
+  all: "Все",
+  in_stock: "В наличии",
+  out_of_stock: "Out of stock",
+};
+
 export interface ShopRow {
   id: number;
   slug: string;
@@ -28,6 +37,7 @@ export interface ShopRow {
 }
 
 export interface CategoryOption {
+  id: number;
   value: string;
   label: string;
   count: number;
@@ -49,6 +59,7 @@ export interface ProductSlices {
 export interface MetricRow {
   scope_type: string;
   scope_ref: string;
+  stock_filter: StockScopeFilter;
   period_type: PeriodType;
   period_key: string;
   product_count: number;
@@ -92,6 +103,7 @@ export interface SeriesPoint {
   periodKey: string;
   avgPrice: number | null;
   discountSkuPct: number | null;
+  discountDepthPct: number | null;
   inStockPct: number | null;
   reviewsDelta: number | null;
   reviewsTotal: number | null;
@@ -99,15 +111,26 @@ export interface SeriesPoint {
   avgRating: number | null;
 }
 
-export interface ComparisonRow {
-  scopeRef: string;
-  label: string;
-  productCount: number;
+export interface MultiSeriesPoint {
+  periodKey: string;
   avgPrice: number | null;
   inStockPct: number | null;
   discountSkuPct: number | null;
   avgRating: number | null;
   reviewsDelta: number | null;
+  reviewsTotal: number | null;
+  productCount: number;
+}
+
+export interface MultiSeriesLine {
+  key: string;
+  label: string;
+  points: MultiSeriesPoint[];
+}
+
+export interface MultiSeriesData {
+  periods: string[];
+  lines: MultiSeriesLine[];
 }
 
 export interface DashboardData {
@@ -117,14 +140,15 @@ export interface DashboardData {
   slices: ProductSlices;
   dimension: Dimension;
   value: string;
+  stockFilter: StockScopeFilter;
+  stockLabel: string;
   periodType: PeriodType;
   periodKey: string;
   periodKeys: string[];
   scopeLabel: string;
   kpi: KpiSummary;
   series: SeriesPoint[];
-  comparison: ComparisonRow[];
-  comparisonDimension: Dimension;
+  multiSeries: MultiSeriesData;
   legal: import("@/lib/legal").LegalInfo | null;
   generatedAt: string;
 }

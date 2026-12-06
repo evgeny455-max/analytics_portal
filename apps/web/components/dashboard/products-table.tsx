@@ -355,7 +355,7 @@ export function ProductsTable({
           </Select>
         </div>
         <div className="space-y-1">
-          <Label htmlFor="filter-stock">Наличие</Label>
+          <Label htmlFor="filter-stock">Наличие в таблице</Label>
           <Select
             id="filter-stock"
             value={params.stock}
@@ -508,7 +508,24 @@ export function ProductsTable({
         <div className="text-xs text-muted-foreground">
           Страница {data.page} из {data.pageCount}
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Label htmlFor="page-size" className="normal-case tracking-normal">
+            Строк на странице
+          </Label>
+          <Select
+            id="page-size"
+            className="h-8 w-[84px]"
+            value={String(params.pageSize)}
+            onChange={(event) =>
+              navigate({ page_size: event.target.value, page: undefined })
+            }
+          >
+            {[10, 20, 50, 100].map((size) => (
+              <option key={size} value={size}>
+                {size}
+              </option>
+            ))}
+          </Select>
           <Button
             variant="outline"
             size="sm"

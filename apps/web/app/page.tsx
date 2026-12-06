@@ -2,9 +2,11 @@ import { logoutAction } from "./actions";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { ComparisonChart } from "@/components/charts/comparison-chart";
+import { GmvChart } from "@/components/charts/gmv-chart";
+import { MultiSeriesChart } from "@/components/charts/multi-series-chart";
 import { PriceDiscountChart } from "@/components/charts/price-discount-chart";
-import { StockReviewsChart } from "@/components/charts/stock-reviews-chart";
+import { ReviewsRatingChart } from "@/components/charts/reviews-rating-chart";
+import { StockSkuChart } from "@/components/charts/stock-sku-chart";
 import { ControlBar } from "@/components/dashboard/control-bar";
 import { KpiCards } from "@/components/dashboard/kpi-cards";
 import { LegalCard } from "@/components/dashboard/legal-card";
@@ -38,6 +40,7 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
     shop: flat.shop,
     dimension: flat.dimension,
     value: flat.value,
+    stock: flat.stock_scope,
     period: flat.period,
     key: flat.key,
   });
@@ -64,8 +67,8 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
   });
 
   const scopeDescription = `${DIMENSION_LABELS[dashboard.dimension]} · ${dashboard.scopeLabel} · ${
-    PERIOD_LABELS[dashboard.periodType]
-  } ${formatPeriodKey(dashboard.periodKey)}`;
+    dashboard.stockLabel
+  } · ${PERIOD_LABELS[dashboard.periodType]} ${formatPeriodKey(dashboard.periodKey)}`;
 
   return (
     <main className="container space-y-4 py-6">
@@ -100,6 +103,7 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
         slices={dashboard.slices}
         dimension={dashboard.dimension}
         value={dashboard.value}
+        stockFilter={dashboard.stockFilter}
         periodType={dashboard.periodType}
         periodKey={dashboard.periodKey}
         periodKeys={dashboard.periodKeys}
@@ -113,9 +117,10 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
       <section className="grid gap-4 xl:grid-cols-2">
         <Card>
           <CardHeader>
-            <CardTitle>Динамика цены и скидок</CardTitle>
+            <CardTitle>Цена и скидки</CardTitle>
             <CardDescription>
-              Средняя цена (левая ось) и доля SKU со скидкой (правая ось) по периодам.
+              Средняя цена (левая ось), доля SKU со скидкой и средняя глубина скидки
+              (правая ось) по периодам.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -125,14 +130,38 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
 
         <Card>
           <CardHeader>
-            <CardTitle>Наличие и прирост отзывов</CardTitle>
+            <CardTitle>Наличие и активные SKU</CardTitle>
             <CardDescription>
-              Доля SKU в наличии и прирост отзывов. Для дня прирост считается к предыдущему
-              снимку.
+              Доля SKU в наличии (левая ось) и количество активных SKU (правая ось).
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <StockReviewsChart data={dashboard.series} />
+            <StockSkuChart data={dashboard.series} />
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Отзывы и рейтинг</CardTitle>
+            <CardDescription>
+              Прирост отзывов (левая ось) и средний рейтинг (правая ось). Для дня прирост
+              считается к предыдущему снимку.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <ReviewsRatingChart data={dashboard.series} />
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Модельный GMV</CardTitle>
+            <CardDescription>
+              Коридор «От — До»: reviews_delta × 50…85 ед. × средняя цена среза.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <GmvChart data={dashboard.series} />
           </CardContent>
         </Card>
       </section>
@@ -140,18 +169,18 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
       <Card>
         <CardHeader>
           <CardTitle>
-            Сравнение:{" "}
-            {dashboard.comparisonDimension === "category"
+            Динамика по разрезу:{" "}
+            {dashboard.dimension === "shop"
               ? "категории"
-              : DIMENSION_LABELS[dashboard.comparisonDimension].toLowerCase()}
+              : DIMENSION_LABELS[dashboard.dimension].toLowerCase()}
           </CardTitle>
           <CardDescription>
-            Значения за {formatPeriodKey(dashboard.periodKey)}. Переключайте метрику над
-            диаграммой. Топ-12 значений по количеству SKU.
+            Мультилинейный график по всем значениям выбранного разреза (для регионов — топ-8).
+            Метрика переключается над графиком. Период: {formatPeriodKey(dashboard.periodKey)}.
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <ComparisonChart data={dashboard.comparison} />
+          <MultiSeriesChart data={dashboard.multiSeries} />
         </CardContent>
       </Card>
 
@@ -179,8 +208,8 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
       </Card>
 
       <footer className="pb-6 text-[11px] leading-relaxed text-muted-foreground">
-        GMV-коридор — модельная оценка по приросту отзывов (reviews_delta × 50…85 ₽), а не
-        фактическая выручка. Юридические и финансовые данные — из открытых источников
+        GMV-коридор — модельная оценка: reviews_delta × 50…85 ед. × средняя цена среза,
+        а не фактическая выручка. Юридические и финансовые данные — из открытых источников
         (ЕГРЮЛ / ГИР БО / ФНС) и носят справочный характер.
       </footer>
     </main>

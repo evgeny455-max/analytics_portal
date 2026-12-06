@@ -11,9 +11,13 @@ export type ScopeType =
   | "processing";
 export type AggregatedPeriodType = PeriodType;
 
+export type StockFilter = "all" | "in_stock" | "out_of_stock";
+export const STOCK_FILTERS: readonly StockFilter[] = ["all", "in_stock", "out_of_stock"];
+
 interface MetricRow {
   scopeType: ScopeType;
   scopeRef: string;
+  stockFilter: StockFilter;
   productCount: number;
   avgPrice: number | null;
   minPrice: number | null;
@@ -33,13 +37,13 @@ interface MetricRow {
 }
 
 const INSERT_SQL = `INSERT INTO aggregated_metrics (
-  scope_type, scope_ref, period_type, period_key,
+  scope_type, scope_ref, stock_filter, period_type, period_key,
   product_count, avg_price, min_price, max_price,
   price_start, price_end, price_change_pct,
   in_stock_pct, discount_sku_pct,
   avg_rating, rating_start, rating_end, rating_delta,
   reviews_total, reviews_delta, sales_estimate
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
 function num(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -53,6 +57,7 @@ function metricParams(row: MetricRow, periodType: AggregatedPeriodType, key: str
   return [
     row.scopeType,
     row.scopeRef,
+    row.stockFilter,
     periodType,
     key,
     row.productCount,
@@ -150,11 +155,21 @@ interface DayScopeRow {
   reviews_total: number | null;
 }
 
-async function fetchDayScope(executor: SqlExecutor, date: string): Promise<DayScopeRow[]> {
+async function fetchDayScope(
+  executor: SqlExecutor,
+  date: string,
+  stockFilter: StockFilter,
+): Promise<DayScopeRow[]> {
   // D1: не более 5 terms в compound SELECT — поэтому два запроса (5 + 2),
   // а не один UNION ALL из 7 веток. Срезы region/caffeine/roast/processing
   // строятся из JSON характеристик products.attributes (миграции 0003–0004),
   // только кофе.
+  const stockCondition =
+    stockFilter === "in_stock"
+      ? " AND ds.in_stock = 1"
+      : stockFilter === "out_of_stock"
+        ? " AND ds.in_stock = 0"
+        : "";
   const aggregates = `
        COUNT(DISTINCT b.product_id) AS product_count,
        AVG(b.price) AS avg_price,
@@ -230,7 +245,7 @@ async function fetchDayScope(executor: SqlExecutor, date: string): Promise<DaySc
          ) AS is_decaf
        FROM daily_snapshots ds
        JOIN products p ON p.id = ds.product_id
-       WHERE ds.date = ?
+       WHERE ds.date = ?${stockCondition}
      )`;
 
   // Запрос 1 (5 terms): shop, category, brand, region, caffeine
@@ -287,41 +302,47 @@ async function fetchDayScope(executor: SqlExecutor, date: string): Promise<DaySc
 }
 
 /**
- * Уровень A: снимки за день → метрики дня по scope (shop/category/brand).
+ * Уровень A: снимки за день → метрики дня по scope (shop/category/brand)
+ * отдельно для пулов all / in_stock / out_of_stock.
  * Возвращает число записанных строк.
  */
 export async function rollupDay(executor: SqlExecutor, date: string): Promise<number> {
   assertDateKey(date);
 
-  const scopeRows = await fetchDayScope(executor, date);
-
-  const rows: MetricRow[] = scopeRows.map((row) => {
-    if (!row.scope_type) {
-      throw new Error("rollupDay: в результате запроса отсутствует scope_type");
-    }
-    const avgPrice = num(row.avg_price);
-    const avgRating = num(row.avg_rating);
-    return {
-      scopeType: row.scope_type as ScopeType,
-      scopeRef: String(row.scope_ref),
-      productCount: Number(row.product_count ?? 0),
-      avgPrice,
-      minPrice: num(row.min_price),
-      maxPrice: num(row.max_price),
-      priceStart: avgPrice,
-      priceEnd: avgPrice,
-      priceChangePct: 0,
-      inStockPct: round2(num(row.in_stock_pct)),
-      discountSkuPct: round2(num(row.discount_sku_pct)),
-      avgRating,
-      ratingStart: avgRating,
-      ratingEnd: avgRating,
-      ratingDelta: 0,
-      reviewsTotal: num(row.reviews_total),
-      reviewsDelta: 0,
-      salesEstimate: 0,
-    };
-  });
+  const rows: MetricRow[] = [];
+  for (const stockFilter of STOCK_FILTERS) {
+    const scopeRows = await fetchDayScope(executor, date, stockFilter);
+    rows.push(
+      ...scopeRows.map((row) => {
+        if (!row.scope_type) {
+          throw new Error("rollupDay: в результате запроса отсутствует scope_type");
+        }
+        const avgPrice = num(row.avg_price);
+        const avgRating = num(row.avg_rating);
+        return {
+          scopeType: row.scope_type as ScopeType,
+          scopeRef: String(row.scope_ref),
+          stockFilter,
+          productCount: Number(row.product_count ?? 0),
+          avgPrice,
+          minPrice: num(row.min_price),
+          maxPrice: num(row.max_price),
+          priceStart: avgPrice,
+          priceEnd: avgPrice,
+          priceChangePct: 0,
+          inStockPct: round2(num(row.in_stock_pct)),
+          discountSkuPct: round2(num(row.discount_sku_pct)),
+          avgRating,
+          ratingStart: avgRating,
+          ratingEnd: avgRating,
+          ratingDelta: 0,
+          reviewsTotal: num(row.reviews_total),
+          reviewsDelta: 0,
+          salesEstimate: 0,
+        };
+      }),
+    );
+  }
 
   return replacePeriod(executor, "day", date, rows);
 }
@@ -329,6 +350,7 @@ export async function rollupDay(executor: SqlExecutor, date: string): Promise<nu
 interface DayPeriodRow {
   scope_type: ScopeType;
   scope_ref: string;
+  stock_filter: StockFilter;
   period_key: string;
   product_count: number;
   avg_price: number | null;
@@ -398,6 +420,7 @@ function computePeriodMetrics(rows: DayPeriodRow[]): MetricRow {
   return {
     scopeType: first.scope_type,
     scopeRef: first.scope_ref,
+    stockFilter: first.stock_filter,
     productCount: Math.max(...rows.map((row) => Number(row.product_count ?? 0))),
     avgPrice,
     minPrice: extremum(rows, (row) => row.min_price, "min"),
@@ -426,18 +449,18 @@ export async function rollupPeriod(
 
   // Читаем только дневные сводки (не сырые снимки) — экономия чтений D1.
   const dayRows = await executor.all<DayPeriodRow>(
-    `SELECT scope_type, scope_ref, period_key, product_count,
+    `SELECT scope_type, scope_ref, stock_filter, period_key, product_count,
             avg_price, min_price, max_price, in_stock_pct, discount_sku_pct,
             avg_rating, reviews_total, sales_estimate
        FROM aggregated_metrics
       WHERE period_type = 'day' AND period_key BETWEEN ? AND ?
-      ORDER BY scope_type, scope_ref, period_key`,
+      ORDER BY scope_type, scope_ref, stock_filter, period_key`,
     [bounds.start, bounds.end],
   );
 
   const groups = new Map<string, DayPeriodRow[]>();
   for (const row of dayRows) {
-    const groupKey = `${row.scope_type}|${row.scope_ref}`;
+    const groupKey = `${row.scope_type}|${row.scope_ref}|${row.stock_filter}`;
     const bucket = groups.get(groupKey);
     if (bucket) bucket.push(row);
     else groups.set(groupKey, [row]);

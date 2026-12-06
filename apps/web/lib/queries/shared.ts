@@ -47,17 +47,18 @@ export async function getShop(slug: string, db: D1Database = getDb()): Promise<S
 export async function listCategories(shopId: number, db: D1Database = getDb()): Promise<CategoryOption[]> {
   const result = await db
     .prepare(
-      `SELECT c.slug AS value, c.name AS label, COUNT(p.id) AS count
+      `SELECT c.id, c.slug AS value, c.name AS label, COUNT(p.id) AS count
          FROM categories c
          LEFT JOIN products p
            ON p.category_id = c.id AND p.is_current = 1 AND p.is_active = 1
         WHERE c.shop_id = ?
-        GROUP BY c.slug, c.name, c.sort_order
+        GROUP BY c.id, c.slug, c.name, c.sort_order
         ORDER BY c.sort_order, c.name`,
     )
     .bind(shopId)
-    .all<{ value: string; label: string; count: number }>();
+    .all<{ id: number; value: string; label: string; count: number }>();
   return (result.results ?? []).map((row) => ({
+    id: Number(row.id),
     value: row.value,
     label: row.label,
     count: Number(row.count ?? 0),

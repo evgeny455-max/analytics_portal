@@ -1,6 +1,7 @@
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
+  formatCompactMoney,
   formatMoney,
   formatNumber,
   formatPercent,
@@ -116,21 +117,21 @@ export function KpiCards({ kpi }: { kpi: KpiSummary }) {
         </CardContent>
       </Card>
 
-      <Card className="sm:col-span-2">
+      <Card>
         <CardHeader className="flex-row items-start justify-between space-y-0 pb-2">
           <CardTitle className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
             GMV — модельный коридор
           </CardTitle>
-          <Badge variant="warning">Оценка по модели</Badge>
+          <Badge variant="warning">модель</Badge>
         </CardHeader>
         <CardContent>
-          <div className="text-2xl font-semibold">
+          <div className="text-lg font-semibold leading-tight">
             {kpi.gmvLow == null || kpi.gmvHigh == null
               ? "—"
-              : `${formatMoney(kpi.gmvLow)} — ${formatMoney(kpi.gmvHigh)}`}
+              : `${formatCompactMoney(kpi.gmvLow)} — ${formatCompactMoney(kpi.gmvHigh)}`}
           </div>
-          <p className="mt-1 text-xs text-muted-foreground">
-            reviews_delta × 50…85 ₽. Не является фактической выручкой.
+          <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+            reviews_delta × 50…85 ед. × ср. цену. Не фактическая выручка.
           </p>
         </CardContent>
       </Card>

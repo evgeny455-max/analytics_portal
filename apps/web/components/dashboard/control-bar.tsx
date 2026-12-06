@@ -12,10 +12,13 @@ import {
   DIMENSIONS,
   DIMENSION_LABELS,
   PERIOD_LABELS,
+  STOCK_SCOPE_FILTERS,
+  STOCK_SCOPE_LABELS,
   type CategoryOption,
   type Dimension,
   type ProductSlices,
   type ShopRow,
+  type StockScopeFilter,
 } from "@/lib/queries/types";
 
 interface ControlBarProps {
@@ -24,6 +27,7 @@ interface ControlBarProps {
   slices: ProductSlices;
   dimension: Dimension;
   value: string;
+  stockFilter: StockScopeFilter;
   periodType: PeriodType;
   periodKey: string;
   periodKeys: string[];
@@ -49,6 +53,7 @@ export function ControlBar({
   slices,
   dimension,
   value,
+  stockFilter,
   periodType,
   periodKey,
   periodKeys,
@@ -95,7 +100,7 @@ export function ControlBar({
         pending && "opacity-60",
       )}
     >
-      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-[1.1fr_1fr_1.2fr_0.8fr_1fr_auto]">
+      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-[1.1fr_1fr_1.2fr_0.7fr_0.85fr_0.9fr_auto]">
         <div className="space-y-1.5">
           <Label htmlFor="shop">Магазин</Label>
           <Select
@@ -166,6 +171,23 @@ export function ControlBar({
             {(Object.keys(PERIOD_LABELS) as PeriodType[]).map((item) => (
               <option key={item} value={item}>
                 {PERIOD_LABELS[item]}
+              </option>
+            ))}
+          </Select>
+        </div>
+
+        <div className="space-y-1.5">
+          <Label htmlFor="stock">Пул наличия</Label>
+          <Select
+            id="stock"
+            value={stockFilter}
+            onChange={(event) =>
+              navigate({ stock_scope: event.target.value, key: undefined })
+            }
+          >
+            {STOCK_SCOPE_FILTERS.map((item) => (
+              <option key={item} value={item}>
+                {STOCK_SCOPE_LABELS[item]}
               </option>
             ))}
           </Select>

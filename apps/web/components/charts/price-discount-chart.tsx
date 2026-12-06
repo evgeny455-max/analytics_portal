@@ -18,6 +18,7 @@ export function PriceDiscountChart({ data }: { data: SeriesPoint[] }) {
     return <EmptyChart />;
   }
   const rows = data.map((point) => ({ ...point, label: formatPeriodKey(point.periodKey) }));
+  const showDots = data.length <= 12;
   return (
     <ResponsiveContainer width="100%" height={300}>
       <ComposedChart data={rows} margin={{ top: 8, right: 16, bottom: 0, left: 0 }}>
@@ -50,7 +51,7 @@ export function PriceDiscountChart({ data }: { data: SeriesPoint[] }) {
           name="Средняя цена"
           stroke="hsl(var(--primary))"
           strokeWidth={2}
-          dot={false}
+          dot={showDots ? { r: 2 } : false}
           connectNulls
         />
         <Line
@@ -61,7 +62,18 @@ export function PriceDiscountChart({ data }: { data: SeriesPoint[] }) {
           stroke="#f59e0b"
           strokeWidth={2}
           strokeDasharray="5 4"
-          dot={false}
+          dot={showDots ? { r: 2 } : false}
+          connectNulls
+        />
+        <Line
+          yAxisId="discount"
+          type="monotone"
+          dataKey="discountDepthPct"
+          name="Глубина скидки"
+          stroke="#dc2626"
+          strokeWidth={1.5}
+          strokeDasharray="2 3"
+          dot={showDots ? { r: 2 } : false}
           connectNulls
         />
       </ComposedChart>

@@ -15,7 +15,7 @@ import { formatNumber, formatPercent, formatPeriodKey } from "@/lib/format";
 import type { SeriesPoint } from "@/lib/queries/types";
 import { EmptyChart } from "./price-discount-chart";
 
-export function StockReviewsChart({ data }: { data: SeriesPoint[] }) {
+export function StockSkuChart({ data }: { data: SeriesPoint[] }) {
   if (data.length === 0) return <EmptyChart />;
   const rows = data.map((point) => ({ ...point, label: formatPeriodKey(point.periodKey) }));
   return (
@@ -30,11 +30,11 @@ export function StockReviewsChart({ data }: { data: SeriesPoint[] }) {
           width={44}
         />
         <YAxis
-          yAxisId="reviews"
+          yAxisId="sku"
           orientation="right"
           tick={{ fontSize: 11 }}
           tickFormatter={(value) => formatNumber(Number(value))}
-          width={52}
+          width={48}
         />
         <Tooltip
           formatter={(value, name) =>
@@ -55,9 +55,9 @@ export function StockReviewsChart({ data }: { data: SeriesPoint[] }) {
           connectNulls
         />
         <Bar
-          yAxisId="reviews"
-          dataKey="reviewsDelta"
-          name="Прирост отзывов"
+          yAxisId="sku"
+          dataKey="productCount"
+          name="Активных SKU"
           fill="#6366f1"
           radius={[3, 3, 0, 0]}
           maxBarSize={22}
