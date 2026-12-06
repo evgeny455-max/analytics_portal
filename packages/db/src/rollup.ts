@@ -1,7 +1,13 @@
 import { periodBounds, periodKey, type PeriodType } from "@analytics/shared";
 import type { SqlExecutor, SqlParam, SqlStatement } from "./executor";
 
-export type ScopeType = "shop" | "category" | "brand";
+export type ScopeType =
+  | "shop"
+  | "category"
+  | "brand"
+  | "region"
+  | "caffeine"
+  | "roast";
 export type AggregatedPeriodType = PeriodType;
 
 interface MetricRow {
@@ -144,38 +150,108 @@ interface DayScopeRow {
 }
 
 async function fetchDayScope(executor: SqlExecutor, date: string): Promise<DayScopeRow[]> {
-  // Аудит H4: один UNION ALL вместо трёх полных сканов daily_snapshots за дату
-  // (3 subrequest → 1). Бренды без имени (brand IS NULL) не агрегируем.
+  // D1: не более 5 terms в compound SELECT — поэтому два запроса (5 + 1),
+  // а не один UNION ALL из 6 веток. Срезы region/caffeine/roast строятся
+  // из JSON характеристик products.attributes (миграция 0003), только кофе.
   const aggregates = `
-       COUNT(DISTINCT ds.product_id) AS product_count,
-       AVG(ds.price) AS avg_price,
-       MIN(ds.price) AS min_price,
-       MAX(ds.price) AS max_price,
-       AVG(ds.in_stock) * 100.0 AS in_stock_pct,
-       AVG(CASE WHEN ds.old_price IS NOT NULL AND ds.old_price > ds.price THEN 1.0 ELSE 0.0 END) * 100.0 AS discount_sku_pct,
-       AVG(ds.rating) AS avg_rating,
-       COALESCE(SUM(ds.reviews_count), 0) AS reviews_total`;
+       COUNT(DISTINCT b.product_id) AS product_count,
+       AVG(b.price) AS avg_price,
+       MIN(b.price) AS min_price,
+       MAX(b.price) AS max_price,
+       AVG(b.in_stock) * 100.0 AS in_stock_pct,
+       AVG(CASE WHEN b.old_price IS NOT NULL AND b.old_price > b.price THEN 1.0 ELSE 0.0 END) * 100.0 AS discount_sku_pct,
+       AVG(b.rating) AS avg_rating,
+       COALESCE(SUM(b.reviews_count), 0) AS reviews_total`;
 
-  return executor.all<DayScopeRow>(
-    `SELECT 'shop' AS scope_type, CAST(p.shop_id AS TEXT) AS scope_ref,${aggregates}
+  const roastRaw = `lower(json_extract(p.attributes, '$."Степень обжарки"'))`;
+
+  const baseCte = `WITH base AS (
+       SELECT
+         ds.product_id, ds.price, ds.old_price, ds.in_stock, ds.rating, ds.reviews_count,
+         p.shop_id, p.category_id, p.brand,
+         CASE WHEN json_valid(p.attributes) THEN
+           COALESCE(
+             json_extract(p.attributes, '$."Регион (норм.)"'),
+             lower(trim(replace(replace(replace(
+               COALESCE(
+                 json_extract(p.attributes, '$."Регион"'),
+                 json_extract(p.attributes, '$."Страна"')
+               ),
+               char(160), ' '), '  ', ' '), '  ', ' ')))
+           )
+         END AS region_norm,
+         CASE WHEN json_valid(p.attributes) THEN
+           CAST(replace(replace(
+             json_extract(p.attributes, '$."Содержание кофеина"'), ',', '.'), '%', ''
+           ) AS REAL)
+         END AS caffeine_num,
+         CASE WHEN json_valid(p.attributes) THEN
+           COALESCE(
+             json_extract(p.attributes, '$."Обжарка (норм.)"'),
+             CASE
+               WHEN ${roastRaw} LIKE '%эспрессо%' THEN 'Эспрессо'
+               WHEN ${roastRaw} LIKE '%фильтр%' THEN 'Фильтр'
+               WHEN ${roastRaw} LIKE '%средн%' THEN 'Средняя'
+               WHEN ${roastRaw} LIKE '%тёмн%' OR ${roastRaw} LIKE '%темн%' THEN 'Тёмная'
+               WHEN ${roastRaw} LIKE '%светл%' THEN 'Светлая'
+               WHEN ${roastRaw} LIKE '%омни%' THEN 'Омни'
+             END
+           )
+         END AS roast_norm,
+         EXISTS (
+           SELECT 1 FROM product_tags t
+            WHERE t.product_id = p.id AND t.tag = 'decaf'
+         ) AS is_decaf
        FROM daily_snapshots ds
        JOIN products p ON p.id = ds.product_id
-      WHERE ds.date = ?
-      GROUP BY p.shop_id
-      UNION ALL
-      SELECT 'category' AS scope_type, CAST(p.category_id AS TEXT) AS scope_ref,${aggregates}
-       FROM daily_snapshots ds
-       JOIN products p ON p.id = ds.product_id
-      WHERE ds.date = ?
-      GROUP BY p.category_id
-      UNION ALL
-      SELECT 'brand' AS scope_type, p.brand AS scope_ref,${aggregates}
-       FROM daily_snapshots ds
-       JOIN products p ON p.id = ds.product_id
-      WHERE ds.date = ? AND p.brand IS NOT NULL
-      GROUP BY p.brand`,
-    [date, date, date],
+       WHERE ds.date = ?
+     )`;
+
+  // Запрос 1 (5 terms): shop, category, brand, region, caffeine
+  const core = await executor.all<DayScopeRow>(
+    `${baseCte}
+     SELECT 'shop' AS scope_type, CAST(b.shop_id AS TEXT) AS scope_ref,${aggregates}
+       FROM base b GROUP BY b.shop_id
+     UNION ALL
+     SELECT 'category', CAST(b.category_id AS TEXT),${aggregates}
+       FROM base b GROUP BY b.category_id
+     UNION ALL
+     SELECT 'brand', b.brand,${aggregates}
+       FROM base b WHERE b.brand IS NOT NULL GROUP BY b.brand
+     UNION ALL
+     SELECT 'region', b.region_norm,${aggregates}
+       FROM base b
+       JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
+      WHERE b.region_norm IS NOT NULL AND b.region_norm <> ''
+      GROUP BY b.region_norm
+     UNION ALL
+     SELECT 'caffeine',
+       CASE
+         WHEN b.is_decaf = 1 THEN 'Decaf (<0.2%)'
+         WHEN b.caffeine_num < 0.2 THEN 'Decaf (<0.2%)'
+         WHEN b.caffeine_num < 1.15 THEN 'Низкий (до 1.15%)'
+         WHEN b.caffeine_num <= 1.4 THEN 'Средний (1.15–1.4%)'
+         ELSE 'Высокий (>1.4%)'
+       END,${aggregates}
+       FROM base b
+       JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
+      WHERE b.is_decaf = 1 OR b.caffeine_num IS NOT NULL
+      GROUP BY 2`,
+    [date],
   );
+
+  // Запрос 2 (1 term): roast
+  const roast = await executor.all<DayScopeRow>(
+    `${baseCte}
+     SELECT 'roast' AS scope_type, b.roast_norm AS scope_ref,${aggregates}
+       FROM base b
+       JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
+      WHERE b.roast_norm IS NOT NULL
+      GROUP BY b.roast_norm`,
+    [date],
+  );
+
+  return [...core, ...roast];
 }
 
 /**
@@ -188,6 +264,9 @@ export async function rollupDay(executor: SqlExecutor, date: string): Promise<nu
   const scopeRows = await fetchDayScope(executor, date);
 
   const rows: MetricRow[] = scopeRows.map((row) => {
+    if (!row.scope_type) {
+      throw new Error("rollupDay: в результате запроса отсутствует scope_type");
+    }
     const avgPrice = num(row.avg_price);
     const avgRating = num(row.avg_rating);
     return {

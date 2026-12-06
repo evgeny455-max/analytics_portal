@@ -4,7 +4,7 @@ import {
   type CategorySlug,
   type ProductRecord,
 } from "@analytics/shared";
-import { extractTastyProduct } from "./nuxt-payload";
+import { extractTastyProduct, type TastyProduct } from "./nuxt-payload";
 import { slugifyRu, tagsForTastyProduct } from "./tags";
 
 export class ParseProductError extends Error {
@@ -122,6 +122,55 @@ function stripHtml(input: string): string {
     .replace(/&amp;/gi, "&")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/**
+ * Характеристики из блока «Подробнее» (`additional_info`).
+ * Ключи — русские названия из карточки; по ним rollup строит срезы
+ * region / caffeine / roast (json_extract по русским ключам).
+ *
+ * Дополнительно кладем производные ключи с нормализованными значениями:
+ * SQLite lower() не умеет кириллицу без ICU, поэтому регистр приводим здесь.
+ */
+function extractAttributes(
+  info: TastyProduct["additional_info"],
+): Record<string, string> | null {
+  if (!Array.isArray(info)) return null;
+  const attributes: Record<string, string> = {};
+  for (const item of info) {
+    const name = typeof item?.name === "string" ? item.name.trim() : "";
+    const value = item?.value;
+    if (!name || value == null) continue;
+    const text = String(value).trim();
+    if (!text) continue;
+    attributes[name.slice(0, 100)] = text.slice(0, 500);
+  }
+
+  const region = attributes["Регион"] ?? attributes["Страна"];
+  if (region) {
+    const normalized = region.replace(/\s+/g, " ").trim().toLocaleLowerCase("ru");
+    if (normalized) attributes["Регион (норм.)"] = normalized;
+  }
+
+  const roast = attributes["Степень обжарки"];
+  if (roast) {
+    const normalized = normalizeRoastLabel(roast);
+    if (normalized) attributes["Обжарка (норм.)"] = normalized;
+  }
+
+  return Object.keys(attributes).length > 0 ? attributes : null;
+}
+
+/** Нормализация степени обжарки к основным бакетам (та же логика, что в rollup). */
+function normalizeRoastLabel(value: string): string | null {
+  const v = value.toLocaleLowerCase("ru");
+  if (v.includes("эспрессо")) return "Эспрессо";
+  if (v.includes("фильтр")) return "Фильтр";
+  if (v.includes("средн")) return "Средняя";
+  if (v.includes("тёмн") || v.includes("темн")) return "Тёмная";
+  if (v.includes("светл")) return "Светлая";
+  if (v.includes("омни")) return "Омни";
+  return null;
 }
 
 function availabilityToStock(availability: string | undefined): boolean | null {
@@ -287,6 +336,7 @@ export function parseTastyProductPage(html: string, pageUrl: string): ProductRec
     Array.isArray(ld?.image) ? ld.image[0] : ld?.image,
     product?.images?.find((image) => typeof image === "string"),
   );
+  const attributes = extractAttributes(product?.additional_info);
 
   const firstOfferPrice = offers
     .map((offer) => toNumber(offer.price))
@@ -387,6 +437,7 @@ export function parseTastyProductPage(html: string, pageUrl: string): ProductRec
       saturation,
       description_short: descriptionShort,
       image_url: imageUrl,
+      attributes,
     } satisfies ProductRecord;
   });
 }

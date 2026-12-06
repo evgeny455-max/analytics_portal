@@ -34,14 +34,14 @@ const CURRENT_ID_SQL = `(SELECT id FROM products WHERE shop_id = ? AND is_curren
 
 const PRODUCT_INSERT_SQL = `INSERT INTO products (
   shop_id, category_id, sku, external_id, name, brand, url, weight_g,
-  image_url, merchant_sku, rating_q, sourness, saturation, description_short,
+  image_url, merchant_sku, rating_q, sourness, saturation, description_short, attributes,
   valid_from, is_current, first_seen_at, last_seen_at, is_active
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1)`;
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1)`;
 
 const PRODUCT_UPDATE_INPLACE_SQL = `UPDATE products
     SET category_id = ?, external_id = ?, name = ?, brand = ?, url = ?, weight_g = ?,
         image_url = ?, merchant_sku = ?, rating_q = ?, sourness = ?, saturation = ?,
-        description_short = ?, last_seen_at = MAX(last_seen_at, ?), is_active = 1,
+        description_short = ?, attributes = ?, last_seen_at = MAX(last_seen_at, ?), is_active = 1,
         updated_at = datetime('now')
   WHERE id = ?`;
 
@@ -59,6 +59,7 @@ interface ProductRow {
   sourness: number | null;
   saturation: number | null;
   description_short: string | null;
+  attributes: string | null;
   category_id: number;
   valid_from: string;
   first_seen_at: string;
@@ -248,7 +249,7 @@ async function ingestGroup(
     const result = await db
       .prepare(
         `SELECT id, sku, external_id, name, brand, url, weight_g, image_url,
-                merchant_sku, rating_q, sourness, saturation, description_short,
+                merchant_sku, rating_q, sourness, saturation, description_short, attributes,
                 category_id, valid_from, first_seen_at
            FROM products
           WHERE shop_id = ? AND is_current = 1 AND sku IN (${placeholders(skuChunk.length)})`,
@@ -268,6 +269,7 @@ async function ingestGroup(
     }
 
     const current = existing.get(record.sku);
+    const attributesJson = record.attributes ? JSON.stringify(record.attributes) : null;
 
     if (!current) {
       statements.push(
@@ -288,6 +290,7 @@ async function ingestGroup(
             record.sourness,
             record.saturation,
             record.description_short,
+            attributesJson,
             dateKey,
             dateKey,
             dateKey,
@@ -308,7 +311,8 @@ async function ingestGroup(
         (current.rating_q ?? null) !== (record.rating_q ?? null) ||
         (current.sourness ?? null) !== (record.sourness ?? null) ||
         (current.saturation ?? null) !== (record.saturation ?? null) ||
-        (current.description_short ?? null) !== (record.description_short ?? null);
+        (current.description_short ?? null) !== (record.description_short ?? null) ||
+        (current.attributes ?? null) !== attributesJson;
 
       if (!changed) {
         statements.push(
@@ -341,6 +345,7 @@ async function ingestGroup(
                 record.sourness,
                 record.saturation,
                 record.description_short,
+                attributesJson,
                 dateKey,
                 current.id,
               ),
@@ -379,6 +384,7 @@ async function ingestGroup(
                 record.sourness,
                 record.saturation,
                 record.description_short,
+                attributesJson,
                 dateKey,
                 current.first_seen_at,
                 dateKey,

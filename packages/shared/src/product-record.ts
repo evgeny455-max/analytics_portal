@@ -61,6 +61,8 @@ export const ProductRecordSchema = z
     /** Краткое описание (дескрипторы вкуса) */
     description_short: z.string().min(1).max(500).nullable().default(null),
     image_url: httpsUrl.nullable().default(null),
+    /** Характеристики из блока «Подробнее» (русский ключ → значение) */
+    attributes: z.record(z.string(), z.string()).nullable().default(null),
 
     // ---- Статус остатков (аудит H2: "закончился", "почти закончился") ----
     stock_level: z.string().min(1).max(40).nullable().default(null),

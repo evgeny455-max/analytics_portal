@@ -71,6 +71,13 @@ export interface TastyProduct {
   is_dolce_gusto_capsule?: boolean;
   is_simple_drip?: boolean;
   is_brew_bag_drip?: boolean;
+  /** Блок «Подробнее»: массив характеристик { key, name, value, description } */
+  additional_info?: Array<{
+    key?: string;
+    name?: string;
+    value?: unknown;
+    description?: string;
+  } | null> | null;
 }
 
 const SPECIAL_VALUES = new Map<number, unknown>([
