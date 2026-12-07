@@ -101,6 +101,18 @@ Windows-сборка идёт через `scripts/opennext.mjs`: он подкл
 чтобы Next standalone не падал с `EPERM` без Developer Mode.
 `nodeLinker: hoisted` в `pnpm-workspace.yaml` фиксирует раскладку зависимостей.
 
+> **Миграции — до деплоя кода, который их читает.** Перед `pnpm web:deploy`
+> и `pnpm worker:deploy` убедитесь, что на проде нет незакрытых миграций:
+>
+> ```bash
+> npx wrangler d1 migrations list analytics-db --remote -c apps/web/wrangler.toml
+> # ожидание: пустой список (No migrations to apply)
+> ```
+>
+> Деплой кода, читающего колонку ещё не применённой миграции, роняет все
+> страницы дашборда (Application error, а за дайджестом — D1_ERROR
+> `no such column: ...`) и ночной rollup-cron с тем же INSERT.
+
 Проверка:
 
 ```bash
