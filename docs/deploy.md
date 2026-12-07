@@ -31,7 +31,8 @@ wrangler d1 create analytics-db
 
 Применить все миграции (включая `0004_processing_and_legal.sql`,
 `0005_stock_filter.sql`, `0006_multi_shop_and_per_kg.sql`,
-`0007_sales_gmv_estimate.sql` и `0008_discount_depth.sql`):
+`0007_sales_gmv_estimate.sql`, `0008_discount_depth.sql` и
+`0009_mif_and_geltek.sql`):
 
 ```bash
 pnpm db:migrate:remote
@@ -182,7 +183,8 @@ Workflow: `.github/workflows/ingest.yml`.
 
 - Расписание: `10 0 * * *` UTC = **03:10 MSK** — после сброса дневных
   квот D1 в 00:00 UTC (Free: 5M rows read/day).
-- Matrix по магазинам: `tastycoffee`, `torrefacto`, `moychay`.
+- Matrix по магазинам: `tastycoffee`, `torrefacto`, `moychay`, `mif`,
+  `geltek`.
 - Ручной запуск: **Actions → Ingest shops → Run workflow**.
   Поле `shop` — `all` или один магазин; `limit` — тестовый прогон
   (например, `5`); пусто = полный прогон с правом делистинга.

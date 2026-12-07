@@ -1,24 +1,35 @@
 import { z } from "zod";
 
+/**
+ * Справочник известных слагов категорий. Контракт категории — гибкая строка
+ * (CategorySlugSchema), поэтому новые ниши (книги, косметика и т.д.) не
+ * требуют правок контракта; список нужен только для человекочитаемых
+ * названий и проверок в парсерах кофейных магазинов.
+ */
 export const CATEGORY_SLUGS = [
   "coffee",
   "tea",
   "accessories",
   "chocolate",
   "giftbox",
+  "books",
+  "cosmetics",
 ] as const;
-export type CategorySlug = (typeof CATEGORY_SLUGS)[number];
+export type CategorySlug = string;
 
 /** Единый источник человекочитаемых названий категорий (аудит M2). */
-export const CATEGORY_LABELS: Record<CategorySlug, string> = {
+export const CATEGORY_LABELS: Record<string, string> = {
   coffee: "Кофе",
   tea: "Чай",
   accessories: "Аксессуары",
   chocolate: "Шоколад",
   giftbox: "Подарочные наборы",
+  books: "Книги",
+  cosmetics: "Косметика",
 };
 
-export const CategorySlugSchema = z.enum(CATEGORY_SLUGS);
+/** Гибкий слаг категории: 1..64 символа (новые ниши без миграций контракта). */
+export const CategorySlugSchema = z.string().min(1).max(64);
 
 /** Только https (аудит C5: защита от javascript: и прочих схем в href). */
 const httpsUrl = z

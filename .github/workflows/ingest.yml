@@ -17,6 +17,8 @@ on:
           - tastycoffee
           - torrefacto
           - moychay
+          - mif
+          - geltek
       limit:
         description: "Сколько карточек на магазин (пусто = полный прогон)"
         required: false
@@ -44,9 +46,9 @@ jobs:
           set -euo pipefail
           case "${SHOP_INPUT}" in
             ""|all)
-              echo 'shops=["tastycoffee","torrefacto","moychay"]' >> "$GITHUB_OUTPUT"
+              echo 'shops=["tastycoffee","torrefacto","moychay","mif","geltek"]' >> "$GITHUB_OUTPUT"
               ;;
-            tastycoffee|torrefacto|moychay)
+            tastycoffee|torrefacto|moychay|mif|geltek)
               echo "shops=[\"${SHOP_INPUT}\"]" >> "$GITHUB_OUTPUT"
               ;;
             *)
