@@ -26,15 +26,41 @@ permissions:
   contents: read
 
 jobs:
+  # Список магазинов для матрицы считаем здесь: в jobs.<job_id>.if
+  # контекст matrix недоступен (Unrecognized named-value: 'matrix'),
+  # а matrix: fromJSON(outputs) не запускает лишние раннеры при выборе
+  # одного магазина вручную.
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      shops: ${{ steps.select.outputs.shops }}
+    steps:
+      - name: Select shops
+        id: select
+        env:
+          # Ввод workflow_dispatch — только через env (не в shell)
+          SHOP_INPUT: ${{ github.event.inputs.shop }}
+        run: |
+          set -euo pipefail
+          case "${SHOP_INPUT}" in
+            ""|all)
+              echo 'shops=["tastycoffee","torrefacto","moychay"]' >> "$GITHUB_OUTPUT"
+              ;;
+            tastycoffee|torrefacto|moychay)
+              echo "shops=[\"${SHOP_INPUT}\"]" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Неизвестный магазин: ${SHOP_INPUT}" >&2
+              exit 1
+              ;;
+          esac
+
   ingest:
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
-        shop:
-          - tastycoffee
-          - torrefacto
-          - moychay
-    if: github.event.inputs.shop == '' || github.event.inputs.shop == 'all' || github.event.inputs.shop == matrix.shop
+        shop: ${{ fromJSON(needs.prepare.outputs.shops) }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
     concurrency:
