@@ -25,6 +25,8 @@ interface ControlBarProps {
   shops: ShopRow[];
   categories: CategoryOption[];
   slices: ProductSlices;
+  /** Магазины с кофейным ассортиментом — для скрытия пустых кофейных разрезов. */
+  coffeeShopIds: number[];
   dimension: Dimension;
   value: string;
   stockFilter: StockScopeFilter;
@@ -51,6 +53,7 @@ export function ControlBar({
   shops,
   categories,
   slices,
+  coffeeShopIds,
   dimension,
   value,
   stockFilter,
@@ -93,6 +96,24 @@ export function ControlBar({
 
   const isShop = dimension === "shop";
 
+  // Аудит 3.1: кофейные разрезы показываем только магазинам с кофейным
+  // ассортиментом (coffeeShopIds) и только при непустых значениях — у
+  // МИФа, Гельтека и Мойчая больше не висят «Обжарка (0)» и «Нет значений».
+  const coffeeShops = new Set(coffeeShopIds);
+  const selectedShop =
+    shops.find((item) => item.slug === (searchParams.shop ?? shops[0]?.slug)) ??
+    shops[0];
+  const selectedShopHasCoffee = selectedShop != null && coffeeShops.has(selectedShop.id);
+  const availableDimensions = DIMENSIONS.filter(
+    (item) =>
+      item === "shop" ||
+      item === "category" ||
+      (selectedShopHasCoffee && countForDimension(item, categories, slices) > 0),
+  );
+  // Глубокая ссылка на недоступный срез (dimension=roast у магазина без
+  // кофе) отображается как «Магазин целиком» — сервер и так фолбэчит.
+  const effectiveDimension = availableDimensions.includes(dimension) ? dimension : "shop";
+
   return (
     <div
       className={cn(
@@ -106,9 +127,23 @@ export function ControlBar({
           <Select
             id="shop"
             value={searchParams.shop ?? shops[0]?.slug ?? ""}
-            onChange={(event) =>
-              navigate({ shop: event.target.value, value: undefined, key: undefined })
-            }
+            onChange={(event) => {
+              const nextShop = shops.find((item) => item.slug === event.target.value);
+              // Аудит 3.1: если у следующего магазина нет кофейного
+              // ассортимента — сбрасываем кофейный срез на «магазин
+              // целиком», вместо тихого фолбэка пустого фильтра.
+              const resetDimension =
+                nextShop != null &&
+                !coffeeShops.has(nextShop.id) &&
+                dimension !== "shop" &&
+                dimension !== "category";
+              navigate({
+                shop: event.target.value,
+                value: undefined,
+                key: undefined,
+                ...(resetDimension ? { dimension: undefined } : {}),
+              });
+            }}
           >
             {shops.map((shop) => (
               <option key={shop.slug} value={shop.slug}>
@@ -122,12 +157,12 @@ export function ControlBar({
           <Label htmlFor="dimension">Разрез</Label>
           <Select
             id="dimension"
-            value={dimension}
+            value={effectiveDimension}
             onChange={(event) =>
               navigate({ dimension: event.target.value, value: undefined, key: undefined })
             }
           >
-            {DIMENSIONS.map((item) => (
+            {availableDimensions.map((item) => (
               <option key={item} value={item}>
                 {DIMENSION_LABELS[item]} ({countForDimension(item, categories, slices)})
               </option>

@@ -12,6 +12,10 @@ export interface SqlExecutor {
   /**
    * Аудит C2: пакетное выполнение — в D1 считается ОДНИМ запросом
    * против лимита subrequests (Free: 50/invocation).
+   *
+   * Возвращает число измененных строк ПО КАЖДОМУ стейтменту —
+   * SQL-агрегация периодов (rollupPeriod) считает результатом
+   * changes INSERT-стейтмента, не вычитывая строки в JS.
    */
-  batch(statements: SqlStatement[]): Promise<void>;
+  batch(statements: SqlStatement[]): Promise<number[]>;
 }

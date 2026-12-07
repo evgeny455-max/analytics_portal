@@ -9,6 +9,7 @@
     "rollup": "tsx scripts/rollup.ts",
     "legal:update": "tsx scripts/update-legal-info.ts",
     "legal:update:remote": "tsx scripts/update-legal-info.ts --remote",
+    "verify:audit": "tsx scripts/verify-audit-fixes.ts",
     "web:build": "pnpm --filter @analytics/web cf:build",
     "web:preview": "pnpm --filter @analytics/web preview",
     "web:deploy": "pnpm --filter @analytics/web run deploy",

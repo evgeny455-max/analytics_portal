@@ -148,13 +148,19 @@ function readBitrixOffers(html: string): BitrixOffer[] {
     }
     const chunk = raw.slice(chunkStart, chunkEnd);
 
-    const itemPrices = /'ITEM_PRICES':\[([\s\S]*?)\]/.exec(chunk)?.[1] ?? "";
+    const itemPrices = /'ITEM_PRICES'\s*:\s*\[([\s\S]*?)\]/.exec(chunk)?.[1] ?? "";
     const article =
-      /'CODE':'CML2_ARTICLE','NAME':'[^']*','VALUE':'([^']*)'/.exec(chunk)?.[1] ?? null;
-    const price = /'PRICE':'([\d.]+)'/.exec(itemPrices)?.[1];
-    const basePrice = /'BASE_PRICE':'([\d.]+)'/.exec(itemPrices)?.[1];
-    const maxQuantity = /'MAX_QUANTITY':'(\d+)'/.exec(chunk)?.[1];
-    const canBuy = /'CAN_BUY':(true|false)/.exec(chunk)?.[1];
+      /'CODE'\s*:\s*'CML2_ARTICLE'\s*,\s*'NAME'\s*:\s*'[^']*'\s*,\s*'VALUE'\s*:\s*'([^']*)'/.exec(
+        chunk,
+      )?.[1] ?? null;
+    // Аудит 1.5: значения Bitrix-хэша бывают и без кавычек (PRICE:761
+    // вместо 'PRICE':'761') — допускаем оба варианта и пробелы вокруг
+    // двоеточия, чтобы смена форматирования шаблона не выключала цены
+    // молча (деградация ловится warnings ниже).
+    const price = /'PRICE'\s*:\s*['"]?([\d.]+)['"]?/.exec(itemPrices)?.[1];
+    const basePrice = /'BASE_PRICE'\s*:\s*['"]?([\d.]+)['"]?/.exec(itemPrices)?.[1];
+    const maxQuantity = /'MAX_QUANTITY'\s*:\s*['"]?(\d+)['"]?/.exec(chunk)?.[1];
+    const canBuy = /'CAN_BUY'\s*:\s*['"]?(true|false)['"]?/.exec(chunk)?.[1];
 
     offers.push({
       id: match[2] ?? match[1] ?? "",
@@ -219,6 +225,16 @@ export function parseGeltekProductPage(html: string, pageUrl: string): ProductRe
   const offers = readBitrixOffers(html);
   const usedSuffixes = new Set<string>();
   const records: ProductRecord[] = [];
+
+  // Аудит 1.5: тихая деградация — inline JS не распознан (сменился формат
+  // Bitrix), фолбэк на JSON-LD теряет stock/old_price/merchant_sku.
+  // Кричим в лог CI, чтобы дрейф замечали до 26-часового freshness.
+  if (offers.length === 0 && group.variants.length > 0) {
+    console.warn(
+      `[geltek] ${pageUrl}: JS_OFFER_ELEMENT не распознан (0 офферов), ` +
+        `fallback на JSON-LD hasVariant (${group.variants.length} шт.) — проверьте формат inline JS`,
+    );
+  }
 
   if (offers.length > 0) {
     for (const offer of offers) {
@@ -308,6 +324,15 @@ export function parseGeltekProductPage(html: string, pageUrl: string): ProductRe
         attributes: Object.keys(attributes).length > 0 ? attributes : null,
       });
     }
+  }
+
+  if (records.length === 0 && offers.length > 0 && group.variants.length > 0) {
+    // Аудит 1.5: офферы найдены, но ни у одного нет PRICE — вероятен дрейф
+    // форматирования JS_OFFER_ELEMENT. Ниже карточка уйдет в skip как
+    // «нет офферов с ценой»; предупреждение делает это видимым в CI.
+    console.warn(
+      `[geltek] ${pageUrl}: ${offers.length} офферов без цены (PRICE не найден в ITEM_PRICES) — проверьте форматирование JS`,
+    );
   }
 
   if (records.length === 0) {

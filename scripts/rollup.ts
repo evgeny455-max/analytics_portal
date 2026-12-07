@@ -164,19 +164,22 @@ class NodeSqliteExecutor implements SqlExecutor {
     return { changes: Number(result.changes ?? 0) };
   }
 
-  /** Аудит C2: локально — в одной транзакции. */
-  async batch(statements: SqlStatement[]): Promise<void> {
-    if (statements.length === 0) return;
+  /** Аудит C2: локально — в одной транзакции. Возвращает changes по стейтментам. */
+  async batch(statements: SqlStatement[]): Promise<number[]> {
+    if (statements.length === 0) return [];
+    const changes: number[] = [];
     this.db.exec("BEGIN");
     try {
       for (const statement of statements) {
-        this.db.prepare(statement.sql).run(...(statement.params ?? []));
+        const result = this.db.prepare(statement.sql).run(...(statement.params ?? []));
+        changes.push(Number(result.changes ?? 0));
       }
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
+    return changes;
   }
 }
 

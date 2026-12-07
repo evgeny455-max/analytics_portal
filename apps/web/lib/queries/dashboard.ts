@@ -3,6 +3,7 @@ import { getDb, type D1Database } from "@/lib/d1";
 import { parseLegalInfo } from "@/lib/legal";
 import {
   listCategories,
+  listCoffeeShopIds,
   listShops,
   loadProductSlices,
 } from "./shared";
@@ -422,9 +423,10 @@ export async function getDashboardData(
   // tastycoffee, что ломало витрину при добавлении новых магазинов).
   const shop = (params.shop ? shops.find((item) => item.slug === params.shop) : null) ?? shops[0]!;
 
-  const [categories, slices] = await Promise.all([
+  const [categories, slices, coffeeShopIds] = await Promise.all([
     listCategories(shop.id, db),
     loadProductSlices(shop.id, db),
+    listCoffeeShopIds(db),
   ]);
 
   const dimension = parseDimension(params.dimension);
@@ -462,6 +464,7 @@ export async function getDashboardData(
     shops,
     categories,
     slices,
+    coffeeShopIds,
     dimension,
     value: resolved.value,
     stockFilter,

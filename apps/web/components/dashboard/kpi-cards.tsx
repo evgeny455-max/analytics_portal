@@ -65,9 +65,15 @@ export function KpiCards({ kpi }: { kpi: KpiSummary }) {
         </CardHeader>
         <CardContent>
           <div className="text-2xl font-semibold">{formatMoney(kpi.avgPrice)}</div>
-          <p className="mt-1 text-xs text-muted-foreground">
-            за 1 кг: <span className="font-medium text-foreground">{formatMoney(kpi.avgPricePerKg)}</span>
-          </p>
+          {/* Аудит 3.2: «за 1 кг» имеет смысл только для весовых
+              ассортиментов (кофе/чай); у книг и косметики weight_g нет —
+              не показываем пустую метрику. */}
+          {kpi.avgPricePerKg == null ? null : (
+            <p className="mt-1 text-xs text-muted-foreground">
+              за 1 кг:{" "}
+              <span className="font-medium text-foreground">{formatMoney(kpi.avgPricePerKg)}</span>
+            </p>
+          )}
           <p className="mt-0.5 text-xs">
             <Delta value={kpi.priceChangePct} suffix="%" /> к прошлому периоду
           </p>

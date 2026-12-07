@@ -159,3 +159,22 @@ export async function listTags(shopId: number, db: D1Database = getDb()): Promis
     count: Number(row.count ?? 0),
   }));
 }
+
+/**
+ * Магазины с кофейным ассортиментом (один запрос на все): UI прячет
+ * разрезы «Регион/Кофеин/Обжарка/Обработка» для магазинов без кофе —
+ * раньше у МИФа, Гельтека и Мойчая висели пустые селекторы «(0)»
+ * (аудит 3.1). Заодно понимает, стоит ли сбрасывать срез при
+ * переключении магазина.
+ */
+export async function listCoffeeShopIds(db: D1Database = getDb()): Promise<number[]> {
+  const result = await db
+    .prepare(
+      `SELECT DISTINCT p.shop_id AS shop_id
+         FROM products p
+         JOIN categories c ON c.id = p.category_id
+        WHERE p.is_current = 1 AND p.is_active = 1 AND c.slug = 'coffee'`,
+    )
+    .all<{ shop_id: number }>();
+  return (result.results ?? []).map((row) => Number(row.shop_id));
+}

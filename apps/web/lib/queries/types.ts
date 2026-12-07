@@ -151,6 +151,8 @@ export interface DashboardData {
   shops: ShopRow[];
   categories: CategoryOption[];
   slices: ProductSlices;
+  /** Магазины с кофейным ассортиментом — UI прячет пустые кофейные разрезы. */
+  coffeeShopIds: number[];
   dimension: Dimension;
   value: string;
   stockFilter: StockScopeFilter;

@@ -1,5 +1,7 @@
 import {
   CATEGORY_LABELS,
+  DELIST_AFTER_STALE_DAYS,
+  SNAPSHOT_HEARTBEAT_DAYS,
   TAG_LABELS,
   type CategorySlug,
   type IngestPayload,
@@ -30,14 +32,16 @@ const GROUP_SIZE = 100;
  * теги и снимки ссылаются на текущую версию через скалярный подзапрос
  * по (shop_id, sku) — индекс idx_products_current_sku.
  *
- * Аудит D1-бюджета (100k rows written/day на Free tier): в steady state
- * на один SKU в день достаточно ДВУХ записей (снимок + last_seen_at).
- * Раньше каждый прогон безусловно переписывал все product_tags
- * (DELETE + INSERT, ~2×N строк) и last_seen_at даже при повторных чанках
- * того же дня — на 14 000 SKU это 150–200k записей в сутки. Теперь:
- *   - теги пишутся диффом (только добавленные/удалённые);
- *   - last_seen_at обновляется только при смене даты;
- *   - идентичный снимок на ту же дату не переписывается.
+ * Аудит D1-бюджета (100k rows written/day на Free tier): ДЕЛЬТА-СНИМКИ.
+ * Снимок дня пишется только при изменении фактов, при износе heartbeat
+ * (SNAPSHOT_HEARTBEAT_DAYS), при реактивации делистнутой строки или при
+ * бэкдейте; сравнение идет с ПОСЛЕДНИМ снимком (MAX(date)), а не со
+ * снимком сегодняшнего дня. В steady state стабильный каталог пишет
+ * 0 строк вместо 2×N в сутки; «тихие» дни rollup добирает carry-forward
+ * окном (packages/db/src/rollup.ts). Делистинг — по отсутствию свежих
+ * снимков (DELIST_AFTER_STALE_DAYS), last_seen_at больше его не
+ * обслуживает и обновляется только вместе с полезной записью.
+ * Теги пишутся диффом (только добавленные/удалённые).
  */
 const CURRENT_ID_SQL = `(SELECT id FROM products WHERE shop_id = ? AND is_current = 1 AND sku = ?)`;
 
@@ -73,9 +77,10 @@ interface ProductRow {
   valid_from: string;
   first_seen_at: string;
   last_seen_at: string;
+  is_active: number;
   /** Текущие теги строки: GROUP_CONCAT через char(31). */
   tag_list: string | null;
-  /** Снимок на дату dateKey (LEFT JOIN) — для пропуска идентичных upsert. */
+  /** Последний снимок SKU (MAX(date), LEFT JOIN) — база дельта-сравнения. */
   snap_price: number | null;
   snap_old_price: number | null;
   snap_stock: number | null;
@@ -112,7 +117,19 @@ function parseTagList(value: string | null): string[] {
   return value.split(TAG_SEPARATOR).filter(Boolean);
 }
 
-/** Есть ли уже идентичный снимок на эту дату — чтобы не писать строку повторно. */
+/** Разница в днях между двумя датами YYYY-MM-DD (to − from). */
+function daysBetweenIso(fromIso: string, toIso: string): number {
+  const from = new Date(`${fromIso}T00:00:00.000Z`).getTime();
+  const to = new Date(`${toIso}T00:00:00.000Z`).getTime();
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return Number.POSITIVE_INFINITY;
+  return Math.round((to - from) / 86_400_000);
+}
+
+/**
+ * Совпадает ли запись с ПОСЛЕДНИМ снимком SKU (не со снимком сегодняшнего
+ * дня): дельта-снимки сравнивают факты с последним известным состоянием,
+ * поэтому повторные чанки и «тихие» дни не пишут строку повторно.
+ */
 function snapshotMatches(row: ProductRow | undefined, record: ProductRecord): boolean {
   if (!row || row.snap_date == null) return false;
   return (
@@ -144,12 +161,16 @@ export async function ingestBatch(
   }
 
   const startedAt = new Date().toISOString();
+  // payload_date — дата collected_at чанка: watermark guard пересчета
+  // rollup (apps/worker) ищет успешные чанки по ней, а не по finished_at,
+  // потому что хвостовые чанки прогона дописываются после запуска
+  // daily-задачи (миграция 0010).
   const runInsert = await db
     .prepare(
-      `INSERT INTO ingest_runs (shop_id, source, status, started_at, products_seen)
-       VALUES (?, ?, 'running', ?, ?)`,
+      `INSERT INTO ingest_runs (shop_id, source, status, started_at, products_seen, payload_date)
+       VALUES (?, ?, 'running', ?, ?, ?)`,
     )
-    .bind(shop.id, payload.source, startedAt, payload.products.length)
+    .bind(shop.id, payload.source, startedAt, payload.products.length, dateKey)
     .run();
   const runId = Number(runInsert.meta.last_row_id ?? 0);
 
@@ -175,7 +196,10 @@ export async function ingestBatch(
     }
 
     // Делистинг — только на последнем чанке полного прогона.
-    // last_seen_at защищает товары, отправленные в предыдущих чанках.
+    // Аудит дельта-снимков: строка «жива», пока у её текущей версии есть
+    // снимок не старше DELIST_AFTER_STALE_DAYS (heartbeat пишет его не
+    // реже раза в SNAPSHOT_HEARTBEAT_DAYS, поэтому активный товар никогда
+    // не делистится). last_seen_at больше не участвует.
     if (payload.full && payload.is_final) {
       const delisted = await db
         .prepare(
@@ -184,7 +208,11 @@ export async function ingestBatch(
            WHERE shop_id = ?
              AND is_current = 1
              AND is_active = 1
-             AND last_seen_at < ?`,
+             AND NOT EXISTS (
+               SELECT 1 FROM daily_snapshots ds
+                WHERE ds.product_id = products.id
+                  AND ds.date >= date(?, '-${DELIST_AFTER_STALE_DAYS} day')
+             )`,
         )
         .bind(shop.id, dateKey)
         .run();
@@ -294,6 +322,7 @@ async function ingestGroup(
         `SELECT p.id, p.sku, p.external_id, p.name, p.brand, p.url, p.weight_g, p.image_url,
                 p.merchant_sku, p.rating_q, p.sourness, p.saturation, p.description_short,
                 p.attributes, p.category_id, p.valid_from, p.first_seen_at, p.last_seen_at,
+                p.is_active,
                 (SELECT GROUP_CONCAT(pt.tag, char(31)) FROM product_tags pt
                   WHERE pt.product_id = p.id) AS tag_list,
                 ds.price AS snap_price, ds.old_price AS snap_old_price, ds.stock AS snap_stock,
@@ -301,10 +330,13 @@ async function ingestGroup(
                 ds.rating AS snap_rating, ds.reviews_count AS snap_reviews_count,
                 ds.date AS snap_date
            FROM products p
-           LEFT JOIN daily_snapshots ds ON ds.product_id = p.id AND ds.date = ?
+           LEFT JOIN daily_snapshots ds
+             ON ds.product_id = p.id
+            AND ds.date = (SELECT MAX(s2.date) FROM daily_snapshots s2
+                            WHERE s2.product_id = p.id)
           WHERE p.shop_id = ? AND p.is_current = 1 AND p.sku IN (${placeholders(skuChunk.length)})`,
       )
-      .bind(dateKey, shopId, ...skuChunk)
+      .bind(shopId, ...skuChunk)
       .all<ProductRow>();
     for (const row of result.results ?? []) existing.set(row.sku, row);
   }
@@ -324,6 +356,24 @@ async function ingestGroup(
     // неизвестен в JS (новый товар или новая версия SCD-2): теги и снимок
     // ссылаются на неё через скалярный подзапрос CURRENT_ID_SQL.
     let rowCreatedInBatch = !current;
+
+    // Дельта-снимки (аудит D1-бюджета): снимок обязателен для новых строк
+    // и версий SCD-2; для неизменных строк — только при изменении фактов,
+    // износе heartbeat, бэкдейте (дата раньше последнего снимка —
+    // историческая корректировка не может «пропуститься» дельтой) или
+    // реактивации делистнутой строки. snap_* приходят из ПОСЛЕДНЕГО
+    // снимка (MAX(date)), поэтому сравнение честное и между датами.
+    let mustWriteSnapshot = true;
+    if (current) {
+      const snapshotChanged = !snapshotMatches(current, record);
+      const stale =
+        current.snap_date == null ||
+        daysBetweenIso(current.snap_date, dateKey) >= SNAPSHOT_HEARTBEAT_DAYS;
+      const backdate =
+        current.snap_date != null && dateKey < current.snap_date;
+      mustWriteSnapshot =
+        snapshotChanged || stale || backdate || current.is_active === 0;
+    }
 
     if (!current) {
       statements.push(
@@ -369,11 +419,11 @@ async function ingestGroup(
         (current.attributes ?? null) !== attributesJson;
 
       if (!changed) {
-        // Аудит D1-бюджета: last_seen_at обновляем только при смене даты —
-        // повторные чанки того же дня не пишут строку повторно.
-        // Делистинг ставит is_active=0 только при last_seen_at < dateKey,
-        // поэтому случай «last_seen == dateKey и is_active == 0» невозможен.
-        if (current.last_seen_at < dateKey) {
+        // Аудит D1-бюджета: last_seen_at обслуживает только наблюдаемость —
+        // делистинг переехал на отсутствие свежих снимков. Обновление
+        // пишем ТОЛЬКО вместе с полезной записью (снимок), чтобы
+        // стабильный каталог не трогал products вовсе.
+        if (mustWriteSnapshot) {
           statements.push(
             db
               .prepare(
@@ -451,6 +501,10 @@ async function ingestGroup(
               ),
           );
           rowCreatedInBatch = true;
+          // Новая версия SCD-2 обязана получить собственный снимок: её
+          // product_id свежий, без записи carry-forward rollup не найдёт
+          // ни одной строки этой версии.
+          mustWriteSnapshot = true;
         }
       }
     }
@@ -494,11 +548,13 @@ async function ingestGroup(
       }
     }
 
-    // Снимок дня (аудит D1-бюджета): пропускаем upsert, если идентичная
-    // строка на эту дату уже записана (повторные чанки/ретраи того же дня).
-    // Для строк, созданных в батче, снимок обязателен.
+    // Снимок дня (дельта, аудит D1-бюджета): пишем только при
+    // mustWriteSnapshot — изменение фактов, износ heartbeat, бэкдейт,
+    // реактивация либо новая строка/версия SCD-2. Повторные чанки не
+    // пишут повторно (сравнение с последним снимком), стабильный каталог
+    // не пишет вовсе.
     const targetRow = current && !rowCreatedInBatch ? current : undefined;
-    if (!snapshotMatches(targetRow, record)) {
+    if (mustWriteSnapshot) {
       statements.push(
         db
           .prepare(

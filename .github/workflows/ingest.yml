@@ -64,7 +64,9 @@ jobs:
       matrix:
         shop: ${{ fromJSON(needs.prepare.outputs.shops) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    # МИФ: ~6,5 тыс. data-URL при паузах 300–700 мс — до ~2,5 ч; запас
+    # под хвост прогона и ретраи buildId (аудит 1.6: 240 мин было впритык).
+    timeout-minutes: 360
     concurrency:
       group: ingest-${{ matrix.shop }}
       cancel-in-progress: false
@@ -108,14 +110,26 @@ jobs:
             exit 1
           fi
 
+          # МИФ: карточки — это _next/data JSON (не HTML), DDoS-Guard на них
+          # не сопротивляется; сокращаем паузы, чтобы полный прогон 6,5 тыс.
+          # карточек не упирался в таймаут job'а (аудит 1.6).
+          MIN_DELAY=500
+          MAX_DELAY=1500
+          if [ "${SHOP}" = "mif" ]; then
+            MIN_DELAY=300
+            MAX_DELAY=700
+          fi
+
           if [ -n "${LIMIT_INPUT}" ]; then
             echo "Тестовый прогон: shop=${SHOP}, limit=${LIMIT_INPUT} (без делистинга)"
             pnpm ingest --shop "${SHOP}" --endpoint "${INGEST_URL}" --token "${INGEST_TOKEN}" \
-              --chunk-size 150 --limit "${LIMIT_INPUT}"
+              --chunk-size 150 --limit "${LIMIT_INPUT}" \
+              --min-delay "${MIN_DELAY}" --max-delay "${MAX_DELAY}" --source github-actions
           else
             echo "Полный прогон: shop=${SHOP} (full-run, разрешает делистинг)"
             # 150 SKU/чанк: меньше пиковое CPU на запрос (Free: 10 мс)
             # и компактнее атомарные батчи D1.
             pnpm ingest --shop "${SHOP}" --endpoint "${INGEST_URL}" --token "${INGEST_TOKEN}" \
-              --chunk-size 150 --all
+              --chunk-size 150 --all \
+              --min-delay "${MIN_DELAY}" --max-delay "${MAX_DELAY}" --source github-actions
           fi

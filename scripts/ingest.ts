@@ -25,6 +25,7 @@ interface Args {
   shop: string;
   endpoint: string;
   token?: string;
+  source: IngestSource;
   chunkSize: number;
   dryRun: boolean;
   limit: number | null;
@@ -48,6 +49,7 @@ function usage(): void {
   --file <path>        Готовый JSON (Payload из parse:tastycoffee или массив записей)
   --endpoint <url>     URL эндпоинта (по умолчанию ${DEFAULT_ENDPOINT})
   --token <token>      Bearer-токен (по умолчанию env INGEST_TOKEN)
+  --source <slug>       cli | vps | cron | github-actions (по умолчанию env GITHUB_ACTIONS)
   --chunk-size <N>     Размер чанка, 1..500 (по умолчанию 500)
   --dry-run            Проверить и показать чанки, не отправляя
   --limit <N>          Для режима парсера: сколько карточек (по умолчанию 50)
@@ -66,10 +68,19 @@ function usage(): void {
 `);
 }
 
+const ALLOWED_SOURCES: readonly IngestSource[] = ["cli", "vps", "cron", "github-actions"];
+
+function defaultSource(): IngestSource {
+  // CI (GitHub Actions) помечает прогоны честным source — раньше они
+  // приходили как 'cli' и путали наблюдаемость (аудит 3.6).
+  return process.env.GITHUB_ACTIONS === "true" ? "github-actions" : "cli";
+}
+
 function parseArgs(argv: string[]): Args {
   const args: Args = {
     shop: DEFAULT_SHOP,
     endpoint: DEFAULT_ENDPOINT,
+    source: defaultSource(),
     chunkSize: 500,
     dryRun: false,
     limit: 50,
@@ -106,6 +117,14 @@ function parseArgs(argv: string[]): Args {
       case "--token":
         args.token = nextValue();
         break;
+      case "--source": {
+        const value = nextValue();
+        if (!ALLOWED_SOURCES.includes(value as IngestSource)) {
+          throw new Error(`Некорректный --source: ${value}`);
+        }
+        args.source = value as IngestSource;
+        break;
+      }
       case "--chunk-size":
         args.chunkSize = Number(nextValue());
         break;
@@ -251,21 +270,26 @@ async function parseFromSite(args: Args): Promise<{ records: ProductRecord[]; me
 
   const recordsBySku = new Map<string, ProductRecord>();
   const errors: string[] = [];
+  const notFound: string[] = [];
   let pages = 0;
+
+  const collect = (parsed: ProductRecord[], url: string): void => {
+    for (const item of parsed) {
+      const checked = ProductRecordSchema.safeParse(item);
+      if (!checked.success) {
+        errors.push(`${url}: ${checked.error.issues.map((i) => i.message).join("; ")}`);
+        continue;
+      }
+      recordsBySku.set(checked.data.sku, checked.data);
+    }
+  };
 
   for (const url of urls) {
     try {
       const response = await fetcher.get(url);
       pages += 1;
       const parsed = parser.parseProduct(response.html, url);
-      for (const item of parsed) {
-        const checked = ProductRecordSchema.safeParse(item);
-        if (!checked.success) {
-          errors.push(`${url}: ${checked.error.issues.map((i) => i.message).join("; ")}`);
-          continue;
-        }
-        recordsBySku.set(checked.data.sku, checked.data);
-      }
+      collect(parsed, url);
       if (args.debug) {
         const first = parsed[0];
         console.log(
@@ -274,7 +298,31 @@ async function parseFromSite(args: Args): Promise<{ records: ProductRecord[]; me
       }
     } catch (error) {
       if (error instanceof ParseProductError) {
-        continue; // страница-не-товар (коллекция и т.п.)
+        continue; // страница-не-товар (коллекция, снятая с продажи и т.п.)
+      }
+      if (error instanceof HttpError && error.status === 404) {
+        // 404 в sitemap — норма (мертвые карточки) и НЕ рушит full-прогон.
+        // Аудит 1.3: для _next/data (МИФ) 404 посреди прогона — это
+        // деплой фронта: парсер обновляет buildId и пересобирает URL,
+        // повторяем запрос один раз.
+        let recovered = false;
+        if (typeof parser.on404Retry === "function") {
+          const retryUrl = await parser.on404Retry(url);
+          if (retryUrl && retryUrl !== url) {
+            try {
+              const response = await fetcher.get(retryUrl);
+              pages += 1;
+              const parsed = parser.parseProduct(response.html, retryUrl);
+              collect(parsed, retryUrl);
+              recovered = true;
+              if (args.debug) console.log(`✓ (после обновления buildId) ${url}`);
+            } catch {
+              // повторный сбой — карточка действительно недоступна
+            }
+          }
+        }
+        if (!recovered) notFound.push(url);
+        continue;
       }
       if (error instanceof HttpError) {
         errors.push(`${url}: HTTP ${error.status}`);
@@ -285,6 +333,12 @@ async function parseFromSite(args: Args): Promise<{ records: ProductRecord[]; me
   }
 
   const records = [...recordsBySku.values()];
+  const attempted = pages + notFound.length;
+  // Шторм 404 (> 25 % попыток) — аномалия (деплой на весь хвост прогона
+  // или сломанный sitemap): full-прогон отменяем, иначе делистинг снял бы
+  // полкаталога, не увидев его в данных.
+  const notFoundOk =
+    notFound.length === 0 || notFound.length <= Math.floor(attempted * 0.25);
   const fullRun =
     args.urls.length === 0 &&
     args.categories.length === 0 &&
@@ -292,12 +346,17 @@ async function parseFromSite(args: Args): Promise<{ records: ProductRecord[]; me
     discoveredCount > 0 &&
     urls.length === discoveredCount &&
     errors.length === 0 &&
+    notFoundOk &&
     records.length > 0;
 
   console.log(
     `Собрано: страниц ${pages}, товаров ${new Set(records.map((r) => r.external_id)).size}, ` +
-      `SKU ${records.length}, ошибок ${errors.length}, full=${fullRun}`,
+      `SKU ${records.length}, ошибок ${errors.length}, 404 ${notFound.length}, full=${fullRun}`,
   );
+  if (notFound.length > 0) {
+    console.error(`Не найдено (404 — не блокирует full): ${notFound.length}`);
+    for (const url of notFound.slice(0, 5)) console.error(`  • ${url}`);
+  }
   if (errors.length > 0) {
     console.error("Ошибки парсинга:");
     for (const message of errors.slice(0, 10)) console.error(`  • ${message}`);
@@ -308,7 +367,7 @@ async function parseFromSite(args: Args): Promise<{ records: ProductRecord[]; me
     meta: {
       collectedAt: new Date().toISOString(),
       full: fullRun,
-      source: "cli",
+      source: args.source,
       pagesFetched: pages,
     },
   };

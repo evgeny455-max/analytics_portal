@@ -105,6 +105,7 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
         shops={dashboard.shops}
         categories={dashboard.categories}
         slices={dashboard.slices}
+        coffeeShopIds={dashboard.coffeeShopIds}
         dimension={dashboard.dimension}
         value={dashboard.value}
         stockFilter={dashboard.stockFilter}

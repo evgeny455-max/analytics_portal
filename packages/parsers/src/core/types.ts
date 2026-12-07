@@ -20,4 +20,12 @@ export interface ShopParser {
   discover(): Promise<string[]>;
   /** Чистая функция: HTML + URL → нормализованные SKU-записи. */
   parseProduct(html: string, url: string): ProductRecord[];
+  /**
+   * Опциональный хук восстановления URL после HTTP 404 (аудит 1.3).
+   * Парсер пересобирает адрес (например, обновляет buildId Next.js
+   * после деплоя фронта посреди прогона) и возвращает URL для одной
+   * повторной попытки либо null, если карточка мертва и ретраю
+   * нечего делать. CLI вызывает хук до того, как 404 станет ошибкой.
+   */
+  on404Retry?(url: string): Promise<string | null>;
 }

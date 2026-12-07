@@ -36,12 +36,13 @@ export class D1Executor implements SqlExecutor {
   }
 
   /** Аудит C2: db.batch() — один subrequest на весь пакет. */
-  async batch(statements: SqlStatement[]): Promise<void> {
-    if (statements.length === 0) return;
-    await this.db.batch(
+  async batch(statements: SqlStatement[]): Promise<number[]> {
+    if (statements.length === 0) return [];
+    const results = await this.db.batch(
       statements.map((statement) =>
         this.db.prepare(statement.sql).bind(...(statement.params ?? [])),
       ),
     );
+    return results.map((result) => result.meta.changes ?? 0);
   }
 }

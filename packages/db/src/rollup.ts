@@ -1,4 +1,10 @@
-import { periodBounds, periodKey, type PeriodType } from "@analytics/shared";
+import {
+  SNAPSHOT_CARRY_WINDOW_DAYS,
+  SNAPSHOT_HEARTBEAT_DAYS,
+  periodBounds,
+  periodKey,
+  type PeriodType,
+} from "@analytics/shared";
 import type { SqlExecutor, SqlParam, SqlStatement } from "./executor";
 
 export type ScopeType =
@@ -22,12 +28,26 @@ export const STOCK_FILTERS: readonly StockFilter[] = ["all", "in_stock", "out_of
 const AVG_PER_KG_MIN_WEIGHT_G = 50;
 
 /**
+ * Аудит бюджета D1 (бренды): в дневном rollup бренд-скоп считаем только
+ * для брендов с >= 3 карточками. Мультибрендовые каталоги следующей
+ * волны (зоотовары, химия) дали бы сотни скоупов × 3 пула × 2 записи
+ * (DELETE+INSERT) в день, раздувая aggregated_metrics и чтения периодов.
+ */
+const BRAND_MIN_PRODUCT_COUNT = 3;
+
+/**
  * На сколько дней назад допустим последний снимок при расчёте движения
  * остатков. Сравнение строго «со вчера» теряло расход, если парсер
  * пропускал карточку на день; дальше N дней атрибуция сомнительна —
  * там могли быть циклы пополнения (аудит 1.6).
+ *
+ * Аудит дельта-снимков: окно обязано покрывать heartbeat
+ * (SNAPSHOT_HEARTBEAT_DAYS) — иначе расход после «тихой» недели
+ * (снимки не менялись, пока цена/остаток стояли на месте) терялся бы
+ * целиком. Промежуточные изменения остатка всегда пишут снимок, поэтому
+ * атрибуция внутри окна остается точной.
  */
-export const DIFF_STOCK_MAX_GAP_DAYS = 3;
+export const DIFF_STOCK_MAX_GAP_DAYS = SNAPSHOT_HEARTBEAT_DAYS;
 
 interface MetricRow {
   scopeType: ScopeType;
@@ -164,78 +184,93 @@ export function periodsCovered(from: string, to: string): CoveredPeriods {
   };
 }
 
-interface DayScopeRow {
-  scope_type: string;
-  scope_ref: string;
-  product_count: number;
-  avg_price: number | null;
-  avg_price_per_kg: number | null;
-  discount_depth_pct: number | null;
-  min_price: number | null;
-  max_price: number | null;
-  in_stock_pct: number | null;
-  discount_sku_pct: number | null;
-  avg_rating: number | null;
-  reviews_total: number | null;
-  sales_estimate: number | null;
-  sales_gmv_estimate: number | null;
+// ==========================================================================
+// Уровень A: снимки -> метрики дня. Однопроходная схема (аудит бюджета D1).
+// ==========================================================================
+
+/**
+ * Суффиксы пулов наличия в колонках однопроходного запроса.
+ */
+type PoolKey = StockFilter;
+
+const POOL_ROW_CONDITION: Record<PoolKey, string> = {
+  all: "TRUE",
+  in_stock: "b.in_stock = 1",
+  out_of_stock: "b.in_stock = 0",
+};
+
+const POOL_CARD_CONDITION: Record<PoolKey, string> = {
+  all: "TRUE",
+  in_stock: "b.card_in_stock = 1",
+  out_of_stock: "b.card_in_stock = 0",
+};
+
+function withPool(pool: PoolKey, condition: string): string {
+  return pool === "all" ? condition : `${POOL_ROW_CONDITION[pool]} AND ${condition}`;
 }
 
-async function fetchDayScope(
-  executor: SqlExecutor,
-  date: string,
-  stockFilter: StockFilter,
-): Promise<DayScopeRow[]> {
-  // D1: не более 5 terms в compound SELECT — поэтому два запроса (5 + 2),
-  // а не один UNION ALL из 7 веток. Срезы region/caffeine/roast/processing
-  // строятся из JSON характеристик products.attributes (миграции 0003–0004),
-  // только кофе.
-  //
-  // Аудит точности пулов наличия: базис base_raw НЕ фильтруется по наличию.
-  // Пул на уровне фасовки — pool, а карточка (external_id) относится к пулу
-  // по принципу «есть живая фасовка» (cards.card_in_stock). Раньше
-  // reviews_total считался по фасовкам, попавшим в пул, и смена наличия
-  // уносила все отзывы карточки из пула in_stock при первом же
-  // out_of_stock — reviews_delta показывал ложные −N/+N.
-  const poolCondition =
-    stockFilter === "in_stock"
-      ? " AND b2.in_stock = 1"
-      : stockFilter === "out_of_stock"
-        ? " AND b2.in_stock = 0"
-        : "";
-  const cardCondition =
-    stockFilter === "in_stock"
-      ? " AND r.card_in_stock = 1"
-      : stockFilter === "out_of_stock"
-        ? " AND r.card_in_stock = 0"
-        : "";
+/**
+ * Агрегаты одного дня сразу для трёх пулов наличия в ОДНОМ проходе по
+ * снимкам. Раньше каждый пул сканировал базу отдельно (2 запроса × 3
+ * пула = 6 полных проходов на дату; на 8 магазинах это ~5M rows read —
+ * весь дневной лимит Free). CASE-условие внутри агрегата эквивалентно
+ * FILTER (WHERE ...) по стоимости, но переносимо между сборками SQLite.
+ */
+function dayAggregateColumns(): string {
+  const cols: string[] = [];
+  const push = (name: string, expr: (pool: PoolKey) => string): void => {
+    for (const pool of STOCK_FILTERS) cols.push(`${expr(pool)} AS ${name}_${pool}`);
+  };
 
-  // Аудит 2.3: цена за 1 кг — средневзвешенная по массе фасовок
-  // (SUM(price)/SUM(weight_g)); пробники легче AVG_PER_KG_MIN_WEIGHT_G
-  // исключены — их высокая удельная цена тянула среднюю вверх.
-  const aggregates = `
-       COUNT(DISTINCT b.product_id) AS product_count,
-       AVG(b.price) AS avg_price,
-       SUM(CASE WHEN b.weight_g >= ${AVG_PER_KG_MIN_WEIGHT_G} THEN b.price END) * 1000.0
-         / NULLIF(SUM(CASE WHEN b.weight_g >= ${AVG_PER_KG_MIN_WEIGHT_G} THEN b.weight_g END), 0) AS avg_price_per_kg,
-       AVG(CASE WHEN b.old_price IS NOT NULL AND b.old_price > b.price
-                THEN (b.old_price - b.price) * 100.0 / b.old_price END) AS discount_depth_pct,
-       MIN(b.price) AS min_price,
-       MAX(b.price) AS max_price,
-       AVG(b.in_stock) * 100.0 AS in_stock_pct,
-       AVG(CASE WHEN b.old_price IS NOT NULL AND b.old_price > b.price THEN 1.0 ELSE 0.0 END) * 100.0 AS discount_sku_pct,
-       AVG(b.rating) AS avg_rating,
-       COALESCE(SUM(b.sold_qty), 0) AS sales_estimate,
-       COALESCE(SUM(b.sold_gmv), 0) AS sales_gmv_estimate`;
+  push("product_count", (pool) =>
+    pool === "all"
+      ? "COUNT(DISTINCT b.product_id)"
+      : `COUNT(DISTINCT CASE WHEN ${POOL_ROW_CONDITION[pool]} THEN b.product_id END)`,
+  );
+  push("avg_price", (pool) => `AVG(CASE WHEN ${POOL_ROW_CONDITION[pool]} THEN b.price END)`);
+  push("avg_price_per_kg", (pool) => {
+    const heavy = withPool(pool, `b.weight_g >= ${AVG_PER_KG_MIN_WEIGHT_G}`);
+    return (
+      `SUM(CASE WHEN ${heavy} THEN b.price END) * 1000.0 / ` +
+      `NULLIF(SUM(CASE WHEN ${heavy} THEN b.weight_g END), 0)`
+    );
+  });
+  push("discount_depth_pct", (pool) => {
+    const discounted = withPool(pool, "b.old_price IS NOT NULL AND b.old_price > b.price");
+    return `AVG(CASE WHEN ${discounted} THEN (b.old_price - b.price) * 100.0 / b.old_price END)`;
+  });
+  push("min_price", (pool) => `MIN(CASE WHEN ${POOL_ROW_CONDITION[pool]} THEN b.price END)`);
+  push("max_price", (pool) => `MAX(CASE WHEN ${POOL_ROW_CONDITION[pool]} THEN b.price END)`);
+  push("in_stock_pct", (pool) => `AVG(CASE WHEN ${POOL_ROW_CONDITION[pool]} THEN b.in_stock END) * 100.0`);
+  push("discount_sku_pct", (pool) => {
+    const discounted = withPool(pool, "b.old_price IS NOT NULL AND b.old_price > b.price");
+    return `AVG(CASE WHEN ${discounted} THEN 1.0 WHEN ${POOL_ROW_CONDITION[pool]} THEN 0.0 END) * 100.0`;
+  });
+  push("avg_rating", (pool) => `AVG(CASE WHEN ${POOL_ROW_CONDITION[pool]} THEN b.rating END)`);
+  push("sales_estimate", (pool) => `COALESCE(SUM(CASE WHEN ${POOL_ROW_CONDITION[pool]} THEN b.sold_qty END), 0)`);
+  push("sales_gmv_estimate", (pool) =>
+    `COALESCE(SUM(CASE WHEN ${POOL_ROW_CONDITION[pool]} THEN b.sold_gmv END), 0)`,
+  );
+  // Аудит точности пулов наличия: отзывы считаются по УНИКАЛЬНЫМ
+  // карточкам (MAX по фасовкам, pool — по card_in_stock), а не по
+  // фасовкам: строка-представитель card_rn = 1 вносит card_reviews
+  // карточки ровно один раз.
+  push("reviews_total", (pool) =>
+    `COALESCE(SUM(CASE WHEN b.card_rn = 1 AND ${POOL_CARD_CONDITION[pool]} THEN b.card_reviews END), 0)`,
+  );
+  return cols.join(",\n        ");
+}
 
-  // reviews_total — по уникальным карточкам (MAX по фасовкам) с её
-  // стабильной принадлежностью к пулу: сумма пулов in_stock + out_of_stock
-  // теперь сходится с пулом all.
-  const reviewsTotal = (condition: string): string =>
-    `(SELECT COALESCE(SUM(r.reviews_count), 0)
-        FROM cards r
-       WHERE ${condition}${cardCondition}) AS reviews_total`;
-
+/**
+ * База дня: carry-forward (аудит дельта-снимков). Берём последний снимок
+ * каждого живого товара (is_current/is_active) в окне до
+ * SNAPSHOT_CARRY_WINDOW_DAYS дней — «тихие» дни без записей не выкалывают
+ * товар из метрик. Движения остатков и decaf вынесены в CTE: раньше они
+ * были коррелированными подзапросами НА КАЖДУЮ строку (~2 probes на снимок).
+ * Окно работоспособно только вместе с ingest-heartbeat
+ * (SNAPSHOT_HEARTBEAT_DAYS) — см. apps/web/lib/ingest.ts.
+ */
+function dayBaseCte(): string {
   const roastRaw = `lower(json_extract(p.attributes, '$."Степень обжарки"'))`;
   const processingRaw = `json_extract(p.attributes, '$."Способ обработки"')`;
   // lower()/LIKE в SQLite без ICU не меняют регистр кириллицы, поэтому
@@ -261,309 +296,236 @@ async function fetchDayScope(
          )
        END`;
 
-  // Аудит 2.2: GMV расхода считается по средней удельной цене ФАСОВОК
-  // карточки (AVG по всем текущим фасовкам с весом за этот день), а не по
-  // цене «представителя» MIN(id) — раньше фасовка-пробник в роли
-  // представителя завышала оценку в 1.5–3 раза.
-  const soldGmv = `COALESCE((
-           SELECT SUM(
-             -sm.quantity *
-             CASE
-               WHEN p.weight_g > 0 THEN COALESCE((
-                 SELECT AVG(s3.price * 1000.0 / p3.weight_g)
-                   FROM daily_snapshots s3
-                   JOIN products p3 ON p3.id = s3.product_id
-                  WHERE p3.shop_id = p.shop_id
-                    AND p3.external_id = p.external_id
-                    AND p3.is_current = 1
-                    AND p3.weight_g > 0
-                    AND s3.date = ds.date
-               ), ds.price * 1.0 / p.weight_g)
-               ELSE ds.price
-             END
-           )
-             FROM stock_movements sm
-            WHERE sm.product_id = p.id
-              AND sm.date = ds.date
-              AND sm.quantity < 0
-         ), 0) AS sold_gmv`;
-
-  const baseCte = `WITH base_raw AS (
-       SELECT
-         ds.product_id, ds.price, ds.old_price, ds.in_stock, ds.rating, ds.reviews_count,
-         p.shop_id, p.external_id, p.category_id, p.brand, p.weight_g,
-         CASE WHEN json_valid(p.attributes) THEN
-           COALESCE(
-             json_extract(p.attributes, '$."Регион (норм.)"'),
-             lower(trim(replace(replace(replace(
-               COALESCE(
-                 json_extract(p.attributes, '$."Регион"'),
-                 json_extract(p.attributes, '$."Страна"')
-               ),
-               char(160), ' '), '  ', ' '), '  ', ' ')))
-           )
-         END AS region_norm,
-         CASE WHEN json_valid(p.attributes) THEN
-           CAST(replace(replace(
-             json_extract(p.attributes, '$."Содержание кофеина"'), ',', '.'), '%', ''
-           ) AS REAL)
-         END AS caffeine_num,
-         CASE WHEN json_valid(p.attributes) THEN
-           COALESCE(
-             json_extract(p.attributes, '$."Обжарка (норм.)"'),
-             CASE
-               WHEN ${roastRaw} LIKE '%эспрессо%' THEN 'Эспрессо'
-               WHEN ${roastRaw} LIKE '%фильтр%' THEN 'Фильтр'
-               WHEN ${roastRaw} LIKE '%средн%' THEN 'Средняя'
-               WHEN ${roastRaw} LIKE '%тёмн%' OR ${roastRaw} LIKE '%темн%' THEN 'Тёмная'
-               WHEN ${roastRaw} LIKE '%светл%' THEN 'Светлая'
-               WHEN ${roastRaw} LIKE '%омни%' THEN 'Омни'
-             END
-           )
-         END AS roast_norm,
-         ${processingNorm} AS processing_norm,
-         COALESCE((
-           SELECT -SUM(sm.quantity)
-             FROM stock_movements sm
-            WHERE sm.product_id = p.id
-              AND sm.date = ds.date
-              AND sm.quantity < 0
-         ), 0) AS sold_qty,
-         ${soldGmv},
-         EXISTS (
-           SELECT 1 FROM product_tags t
-            WHERE t.product_id = p.id AND t.tag = 'decaf'
-         ) AS is_decaf
-       FROM daily_snapshots ds
-       JOIN products p ON p.id = ds.product_id
-       WHERE ds.date = ?
-     ),
-     base AS (
-       SELECT base_raw.*,
-         CASE
-           WHEN is_decaf = 1 OR caffeine_num < 0.2 THEN 'Decaf (<0.2%)'
-           WHEN caffeine_num < 1.15 THEN 'Низкий (до 1.15%)'
-           WHEN caffeine_num <= 1.4 THEN 'Средний (1.15–1.4%)'
-           WHEN caffeine_num > 1.4 THEN 'Высокий (>1.4%)'
-         END AS caffeine_bucket
-       FROM base_raw
-     ),
-     cards AS (
-       SELECT
-         shop_id, external_id, category_id, brand, region_norm,
-         caffeine_bucket, roast_norm, processing_norm,
-         MAX(reviews_count) AS reviews_count,
-         MAX(in_stock) AS card_in_stock
-       FROM base
-       GROUP BY
-         shop_id, external_id, category_id, brand, region_norm,
-         caffeine_bucket, roast_norm, processing_norm
-     ),
-     pool AS (
-       SELECT b2.* FROM base b2 WHERE 1 = 1${poolCondition}
-     )`;
-
-  // Запрос 1 (5 terms): shop, category, brand, region, caffeine.
-  const core = await executor.all<DayScopeRow>(
-    `${baseCte}
-     SELECT 'shop' AS scope_type, CAST(b.shop_id AS TEXT) AS scope_ref,${aggregates},
-       ${reviewsTotal("r.shop_id = b.shop_id")}
-       FROM pool b GROUP BY b.shop_id
-     UNION ALL
-     SELECT 'category', CAST(b.category_id AS TEXT),${aggregates},
-       ${reviewsTotal("r.category_id = b.category_id")}
-       FROM pool b GROUP BY b.category_id
-     UNION ALL
-     SELECT 'brand', b.brand,${aggregates},
-       ${reviewsTotal("r.brand = b.brand")}
-       FROM pool b WHERE b.brand IS NOT NULL GROUP BY b.brand
-     UNION ALL
-     SELECT 'region', b.region_norm,${aggregates},
-       ${reviewsTotal("r.region_norm = b.region_norm")}
-       FROM pool b
-       JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
-      WHERE b.region_norm IS NOT NULL AND b.region_norm <> ''
-      GROUP BY b.region_norm
-     UNION ALL
-     SELECT 'caffeine', b.caffeine_bucket,${aggregates},
-       ${reviewsTotal("r.caffeine_bucket = b.caffeine_bucket")}
-       FROM pool b
-       JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
-      WHERE b.caffeine_bucket IS NOT NULL
-      GROUP BY b.caffeine_bucket`,
-    [date],
-  );
-
-  // Запрос 2 (2 terms): roast + processing
-  const roastAndProcessing = await executor.all<DayScopeRow>(
-    `${baseCte}
-     SELECT 'roast' AS scope_type, b.roast_norm AS scope_ref,${aggregates},
-       ${reviewsTotal("r.roast_norm = b.roast_norm")}
-       FROM pool b
-       JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
-      WHERE b.roast_norm IS NOT NULL
-      GROUP BY b.roast_norm
-     UNION ALL
-     SELECT 'processing' AS scope_type, b.processing_norm AS scope_ref,${aggregates},
-       ${reviewsTotal("r.processing_norm = b.processing_norm")}
-       FROM pool b
-       JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'
-      WHERE b.processing_norm IS NOT NULL AND b.processing_norm <> ''
-      GROUP BY b.processing_norm`,
-    [date],
-  );
-
-  return [...core, ...roastAndProcessing];
+  return `WITH decaf AS (
+    SELECT DISTINCT product_id FROM product_tags WHERE tag = 'decaf'
+  ),
+  snap AS (
+    SELECT
+      ds.product_id, ds.price, ds.old_price, ds.in_stock, ds.rating, ds.reviews_count,
+      p.shop_id, p.external_id, p.category_id, p.brand, p.weight_g,
+      CASE WHEN json_valid(p.attributes) THEN
+        COALESCE(
+          json_extract(p.attributes, '$."Регион (норм.)"'),
+          lower(trim(replace(replace(replace(
+            COALESCE(
+              json_extract(p.attributes, '$."Регион"'),
+              json_extract(p.attributes, '$."Страна"')
+            ),
+            char(160), ' '), '  ', ' '), '  ', ' ')))
+        )
+      END AS region_norm,
+      CASE WHEN json_valid(p.attributes) THEN
+        CAST(replace(replace(
+          json_extract(p.attributes, '$."Содержание кофеина"'), ',', '.'), '%', ''
+        ) AS REAL)
+      END AS caffeine_num,
+      CASE WHEN json_valid(p.attributes) THEN
+        COALESCE(
+          json_extract(p.attributes, '$."Обжарка (норм.)"'),
+          CASE
+            WHEN ${roastRaw} LIKE '%эспрессо%' THEN 'Эспрессо'
+            WHEN ${roastRaw} LIKE '%фильтр%' THEN 'Фильтр'
+            WHEN ${roastRaw} LIKE '%средн%' THEN 'Средняя'
+            WHEN ${roastRaw} LIKE '%тёмн%' OR ${roastRaw} LIKE '%темн%' THEN 'Тёмная'
+            WHEN ${roastRaw} LIKE '%светл%' THEN 'Светлая'
+            WHEN ${roastRaw} LIKE '%омни%' THEN 'Омни'
+          END
+        )
+      END AS roast_norm,
+      ${processingNorm} AS processing_norm,
+      (dc.product_id IS NOT NULL) AS is_decaf
+    FROM daily_snapshots ds
+    JOIN products p ON p.id = ds.product_id AND p.is_current = 1 AND p.is_active = 1
+    LEFT JOIN decaf dc ON dc.product_id = ds.product_id
+    WHERE ds.date = (
+      SELECT MAX(s2.date) FROM daily_snapshots s2
+       WHERE s2.product_id = ds.product_id
+         AND s2.date <= ? AND s2.date >= date(?, '-${SNAPSHOT_CARRY_WINDOW_DAYS} day')
+    )
+  ),
+  perkg AS (
+    SELECT shop_id, external_id, AVG(price * 1000.0 / weight_g) AS avg_price_per_g
+      FROM snap
+     WHERE weight_g > 0
+     GROUP BY shop_id, external_id
+  ),
+  movements AS (
+    SELECT
+      sm.product_id,
+      SUM(CASE WHEN sm.quantity < 0 THEN -sm.quantity ELSE 0 END) AS sold_qty,
+      SUM(CASE WHEN sm.quantity < 0
+          THEN -sm.quantity * CASE
+                 WHEN s.weight_g > 0 THEN COALESCE(pk.avg_price_per_g, s.price * 1000.0 / s.weight_g)
+                 ELSE s.price
+               END
+          ELSE 0 END) AS sold_gmv
+    FROM stock_movements sm
+    JOIN snap s ON s.product_id = sm.product_id
+    LEFT JOIN perkg pk ON pk.shop_id = s.shop_id AND pk.external_id = s.external_id
+    WHERE sm.date = ?
+    GROUP BY sm.product_id
+  ),
+  base_raw AS (
+    SELECT
+      sn.*,
+      CASE WHEN sn.is_decaf = 1 OR sn.caffeine_num < 0.2 THEN 'Decaf (<0.2%)'
+           WHEN sn.caffeine_num < 1.15 THEN 'Низкий (до 1.15%)'
+           WHEN sn.caffeine_num <= 1.4 THEN 'Средний (1.15–1.4%)'
+           WHEN sn.caffeine_num > 1.4 THEN 'Высокий (>1.4%)'
+      END AS caffeine_bucket,
+      COALESCE(mv.sold_qty, 0) AS sold_qty,
+      COALESCE(mv.sold_gmv, 0) AS sold_gmv
+    FROM snap sn
+    LEFT JOIN movements mv ON mv.product_id = sn.product_id
+  ),
+  base_win AS (
+    SELECT
+      base_raw.*,
+      MAX(base_raw.reviews_count) OVER w_card AS card_reviews,
+      MAX(base_raw.in_stock) OVER w_card AS card_in_stock,
+      ROW_NUMBER() OVER w_card_order AS card_rn
+    FROM base_raw
+    WINDOW
+      w_card AS (PARTITION BY base_raw.shop_id, base_raw.external_id, base_raw.category_id,
+                 base_raw.brand, base_raw.region_norm, base_raw.caffeine_bucket,
+                 base_raw.roast_norm, base_raw.processing_norm),
+      w_card_order AS (PARTITION BY base_raw.shop_id, base_raw.external_id, base_raw.category_id,
+                 base_raw.brand, base_raw.region_norm, base_raw.caffeine_bucket,
+                 base_raw.roast_norm, base_raw.processing_norm ORDER BY base_raw.product_id)
+  )`;
 }
+
+const COFFEE_JOIN = `JOIN categories c ON c.id = b.category_id AND c.slug = 'coffee'`;
 
 /**
  * Уровень A: снимки за день → метрики дня по scope (shop/category/brand/
  * region/caffeine/roast/processing) отдельно для пулов all / in_stock /
- * out_of_stock. Возвращает число записанных строк.
+ * out_of_stock — одним проходом на запрос (аудит бюджета D1).
+ * Возвращает число записанных строк.
  */
 export async function rollupDay(executor: SqlExecutor, date: string): Promise<number> {
   assertDateKey(date);
 
+  const aggCols = dayAggregateColumns();
+  const base = dayBaseCte();
+  const params: SqlParam[] = [date, date, date];
+
+  // D1: не более 5 terms в compound SELECT — поэтому два запроса (5 + 2),
+  // а не один UNION ALL из 7 веток. Срезы region/caffeine/roast/processing
+  // строятся из JSON характеристик products.attributes (миграции 0003–0004),
+  // только кофе. Бренды — с порогом BRAND_MIN_PRODUCT_COUNT.
+  const [core, roastAndProcessing] = await Promise.all([
+    executor.all(`${base}
+      SELECT 'shop' AS scope_type, CAST(b.shop_id AS TEXT) AS scope_ref,
+        ${aggCols}
+        FROM base_win b
+       GROUP BY b.shop_id
+      UNION ALL
+      SELECT 'category', CAST(b.category_id AS TEXT),
+        ${aggCols}
+        FROM base_win b
+       GROUP BY b.category_id
+      UNION ALL
+      SELECT 'brand', b.brand,
+        ${aggCols}
+        FROM base_win b
+       WHERE b.brand IS NOT NULL
+       GROUP BY b.brand
+      HAVING COUNT(DISTINCT b.product_id) >= ${BRAND_MIN_PRODUCT_COUNT}
+      UNION ALL
+      SELECT 'region', b.region_norm,
+        ${aggCols}
+        FROM base_win b
+        ${COFFEE_JOIN}
+       WHERE b.region_norm IS NOT NULL AND b.region_norm <> ''
+       GROUP BY b.region_norm
+      UNION ALL
+      SELECT 'caffeine', b.caffeine_bucket,
+        ${aggCols}
+        FROM base_win b
+        ${COFFEE_JOIN}
+       WHERE b.caffeine_bucket IS NOT NULL
+       GROUP BY b.caffeine_bucket`, params),
+    executor.all(`${base}
+      SELECT 'roast' AS scope_type, b.roast_norm AS scope_ref,
+        ${aggCols}
+        FROM base_win b
+        ${COFFEE_JOIN}
+       WHERE b.roast_norm IS NOT NULL
+       GROUP BY b.roast_norm
+      UNION ALL
+      SELECT 'processing', b.processing_norm,
+        ${aggCols}
+        FROM base_win b
+        ${COFFEE_JOIN}
+       WHERE b.processing_norm IS NOT NULL AND b.processing_norm <> ''
+       GROUP BY b.processing_norm`, params),
+  ]);
+
   const rows: MetricRow[] = [];
-  for (const stockFilter of STOCK_FILTERS) {
-    const scopeRows = await fetchDayScope(executor, date, stockFilter);
-    rows.push(
-      ...scopeRows.map((row) => {
-        if (!row.scope_type) {
-          throw new Error("rollupDay: в результате запроса отсутствует scope_type");
-        }
-        const avgPrice = num(row.avg_price);
-        const avgRating = num(row.avg_rating);
-        return {
-          scopeType: row.scope_type as ScopeType,
-          scopeRef: String(row.scope_ref),
-          stockFilter,
-          productCount: Number(row.product_count ?? 0),
-          avgPrice,
-          avgPricePerKg: round2(num(row.avg_price_per_kg)),
-          discountDepthPct: round2(num(row.discount_depth_pct)),
-          minPrice: num(row.min_price),
-          maxPrice: num(row.max_price),
-          priceStart: avgPrice,
-          priceEnd: avgPrice,
-          priceChangePct: 0,
-          inStockPct: round2(num(row.in_stock_pct)),
-          discountSkuPct: round2(num(row.discount_sku_pct)),
-          avgRating,
-          ratingStart: avgRating,
-          ratingEnd: avgRating,
-          ratingDelta: 0,
-          reviewsTotal: num(row.reviews_total),
-          reviewsDelta: 0,
-          salesEstimate: Math.round(num(row.sales_estimate) ?? 0),
-          salesGmvEstimate: Math.round(num(row.sales_gmv_estimate) ?? 0),
-        };
-      }),
-    );
+  for (const row of [...core, ...roastAndProcessing]) {
+    const scopeType = row["scope_type"];
+    if (typeof scopeType !== "string" || !scopeType) {
+      throw new Error("rollupDay: в результате запроса отсутствует scope_type");
+    }
+    const scopeRef = String(row["scope_ref"]);
+    for (const stockFilter of STOCK_FILTERS) {
+      const avgPrice = num(row[`avg_price_${stockFilter}`]);
+      const avgRating = num(row[`avg_rating_${stockFilter}`]);
+      rows.push({
+        scopeType: scopeType as ScopeType,
+        scopeRef,
+        stockFilter,
+        productCount: Number(row[`product_count_${stockFilter}`] ?? 0),
+        avgPrice,
+        avgPricePerKg: round2(num(row[`avg_price_per_kg_${stockFilter}`])),
+        discountDepthPct: round2(num(row[`discount_depth_pct_${stockFilter}`])),
+        minPrice: num(row[`min_price_${stockFilter}`]),
+        maxPrice: num(row[`max_price_${stockFilter}`]),
+        priceStart: avgPrice,
+        priceEnd: avgPrice,
+        priceChangePct: 0,
+        inStockPct: round2(num(row[`in_stock_pct_${stockFilter}`])),
+        discountSkuPct: round2(num(row[`discount_sku_pct_${stockFilter}`])),
+        avgRating,
+        ratingStart: avgRating,
+        ratingEnd: avgRating,
+        ratingDelta: 0,
+        reviewsTotal: num(row[`reviews_total_${stockFilter}`]),
+        reviewsDelta: 0,
+        salesEstimate: Math.round(num(row[`sales_estimate_${stockFilter}`]) ?? 0),
+        salesGmvEstimate: Math.round(num(row[`sales_gmv_estimate_${stockFilter}`]) ?? 0),
+      });
+    }
   }
 
   return replacePeriod(executor, "day", date, rows);
 }
 
-interface DayPeriodRow {
-  scope_type: ScopeType;
-  scope_ref: string;
-  stock_filter: StockFilter;
-  period_key: string;
-  product_count: number;
-  avg_price: number | null;
-  avg_price_per_kg: number | null;
-  discount_depth_pct: number | null;
-  min_price: number | null;
-  max_price: number | null;
-  in_stock_pct: number | null;
-  discount_sku_pct: number | null;
-  avg_rating: number | null;
-  reviews_total: number | null;
-  sales_estimate: number | null;
-  sales_gmv_estimate: number | null;
+// ==========================================================================
+// Уровень B: дни -> месяц/квартал/год. SQL-агрегация (аудит CPU Free: 10 мс).
+// ==========================================================================
+
+/** Средневзвешенное по product_count (паритет weightedAverage из JS). */
+function periodWeighted(column: string, round: boolean): string {
+  const expr =
+    `SUM(${column} * product_count) / ` +
+    `NULLIF(SUM(CASE WHEN ${column} IS NOT NULL THEN product_count END), 0)`;
+  return round ? `ROUND(${expr}, 2)` : expr;
 }
 
-function weightedAverage(
-  rows: DayPeriodRow[],
-  pick: (row: DayPeriodRow) => number | null,
-): number | null {
-  let sum = 0;
-  let weight = 0;
-  for (const row of rows) {
-    const value = pick(row);
-    const rowWeight = Number(row.product_count ?? 0);
-    if (value == null || !Number.isFinite(value) || rowWeight <= 0) continue;
-    sum += value * rowWeight;
-    weight += rowWeight;
-  }
-  return weight > 0 ? sum / weight : null;
-}
-
-function extremum(
-  rows: DayPeriodRow[],
-  pick: (row: DayPeriodRow) => number | null,
-  mode: "min" | "max",
-): number | null {
-  let result: number | null = null;
-  for (const row of rows) {
-    const value = pick(row);
-    if (value == null || !Number.isFinite(value)) continue;
-    result = result == null ? value : mode === "min" ? Math.min(result, value) : Math.max(result, value);
-  }
-  return result;
-}
-
-/** Уровень B: дневные сводки → метрики месяца/квартала/года. */
-function computePeriodMetrics(rows: DayPeriodRow[]): MetricRow {
-  const first = rows[0]!;
-  const last = rows[rows.length - 1]!;
-
-  const avgPrice = weightedAverage(rows, (row) => row.avg_price);
-  const priceStart = num(first.avg_price);
-  const priceEnd = num(last.avg_price);
-  const priceChangePct =
-    priceStart != null && priceEnd != null && priceStart !== 0
-      ? ((priceEnd - priceStart) / priceStart) * 100
-      : null;
-
-  const ratingStart = num(first.avg_rating);
-  const ratingEnd = num(last.avg_rating);
-  const ratingDelta =
-    ratingStart != null && ratingEnd != null ? ratingEnd - ratingStart : null;
-
-  const reviewsTotal = num(last.reviews_total);
-  const reviewsDelta =
-    num(first.reviews_total) != null && reviewsTotal != null
-      ? reviewsTotal - (first.reviews_total as number)
-      : null;
-
-  return {
-    scopeType: first.scope_type,
-    scopeRef: first.scope_ref,
-    stockFilter: first.stock_filter,
-    productCount: Math.max(...rows.map((row) => Number(row.product_count ?? 0))),
-    avgPrice,
-    avgPricePerKg: round2(weightedAverage(rows, (row) => row.avg_price_per_kg)),
-    discountDepthPct: round2(weightedAverage(rows, (row) => row.discount_depth_pct)),
-    minPrice: extremum(rows, (row) => row.min_price, "min"),
-    maxPrice: extremum(rows, (row) => row.max_price, "max"),
-    priceStart,
-    priceEnd,
-    priceChangePct: round2(priceChangePct),
-    inStockPct: round2(weightedAverage(rows, (row) => row.in_stock_pct)),
-    discountSkuPct: round2(weightedAverage(rows, (row) => row.discount_sku_pct)),
-    avgRating: round2(weightedAverage(rows, (row) => row.avg_rating)),
-    ratingStart,
-    ratingEnd,
-    ratingDelta: round2(ratingDelta),
-    reviewsTotal,
-    reviewsDelta,
-    salesEstimate: rows.reduce((sum, row) => sum + (num(row.sales_estimate) ?? 0), 0),
-    salesGmvEstimate: rows.reduce((sum, row) => sum + (num(row.sales_gmv_estimate) ?? 0), 0),
-  };
-}
-
+/**
+ * Уровень B: дневные сводки → метрики месяца/квартала/года.
+ *
+ * Аудит CPU воркера (Free: 10 мс/вызов): раньше rollupPeriod вычитывал ВСЕ
+ * day-строки периода в JS (на 8 магазинах год = ~220 тыс. строк / ~27 МБ
+ * JSON — гарантированный превышение CPU и памяти воркера уже на квартале)
+ * и агрегировал циклом computePeriodMetrics. Теперь весь расчет — один
+ * INSERT ... SELECT внутри D1: JS не каса́ется строк, батч из DELETE+INSERT
+ * = 1 subrequest. Семантика сохранена: взвешенные средние по product_count,
+ * price_start/end и reviews_total по первому/последнему дню (ROW_NUMBER),
+ * sales_* суммируются, null-пропуски как в weightedAverage.
+ */
 export async function rollupPeriod(
   executor: SqlExecutor,
   periodType: Exclude<PeriodType, "day">,
@@ -571,28 +533,74 @@ export async function rollupPeriod(
 ): Promise<number> {
   const bounds = periodBounds(periodType, key);
 
-  // Читаем только дневные сводки (не сырые снимки) — экономия чтений D1.
-  const dayRows = await executor.all<DayPeriodRow>(
-    `SELECT scope_type, scope_ref, stock_filter, period_key, product_count,
-            avg_price, avg_price_per_kg, discount_depth_pct, min_price, max_price,
-            in_stock_pct, discount_sku_pct,
-            avg_rating, reviews_total, sales_estimate, sales_gmv_estimate
-       FROM aggregated_metrics
-      WHERE period_type = 'day' AND period_key BETWEEN ? AND ?
-      ORDER BY scope_type, scope_ref, stock_filter, period_key`,
-    [bounds.start, bounds.end],
-  );
+  const changes = await executor.batch([
+    {
+      sql: "DELETE FROM aggregated_metrics WHERE period_type = ? AND period_key = ?",
+      params: [periodType, key],
+    },
+    {
+      sql: `INSERT INTO aggregated_metrics (
+  scope_type, scope_ref, stock_filter, period_type, period_key,
+  product_count, avg_price, avg_price_per_kg, discount_depth_pct,
+  min_price, max_price, price_start, price_end, price_change_pct,
+  in_stock_pct, discount_sku_pct,
+  avg_rating, rating_start, rating_end, rating_delta,
+  reviews_total, reviews_delta, sales_estimate, sales_gmv_estimate
+)
+WITH d AS (
+  SELECT scope_type, scope_ref, stock_filter, period_key, product_count,
+         avg_price, avg_price_per_kg, discount_depth_pct, min_price, max_price,
+         in_stock_pct, discount_sku_pct, avg_rating, reviews_total,
+         sales_estimate, sales_gmv_estimate,
+         ROW_NUMBER() OVER (PARTITION BY scope_type, scope_ref, stock_filter
+                            ORDER BY period_key ASC) AS rn_first,
+         ROW_NUMBER() OVER (PARTITION BY scope_type, scope_ref, stock_filter
+                            ORDER BY period_key DESC) AS rn_last
+    FROM aggregated_metrics
+   WHERE period_type = 'day' AND period_key BETWEEN ? AND ?
+),
+g AS (
+  SELECT
+    scope_type, scope_ref, stock_filter,
+    MAX(product_count) AS product_count,
+    ${periodWeighted("avg_price", false)} AS avg_price,
+    ${periodWeighted("avg_price_per_kg", true)} AS avg_price_per_kg,
+    ${periodWeighted("discount_depth_pct", true)} AS discount_depth_pct,
+    MIN(min_price) AS min_price,
+    MAX(max_price) AS max_price,
+    MAX(CASE WHEN rn_first = 1 THEN avg_price END) AS price_start,
+    MAX(CASE WHEN rn_last = 1 THEN avg_price END) AS price_end,
+    ${periodWeighted("in_stock_pct", true)} AS in_stock_pct,
+    ${periodWeighted("discount_sku_pct", true)} AS discount_sku_pct,
+    ${periodWeighted("avg_rating", true)} AS avg_rating,
+    MAX(CASE WHEN rn_first = 1 THEN avg_rating END) AS rating_start,
+    MAX(CASE WHEN rn_last = 1 THEN avg_rating END) AS rating_end,
+    MAX(CASE WHEN rn_last = 1 THEN reviews_total END) AS reviews_total,
+    MAX(CASE WHEN rn_first = 1 THEN reviews_total END) AS reviews_start,
+    COALESCE(SUM(sales_estimate), 0) AS sales_estimate,
+    COALESCE(SUM(sales_gmv_estimate), 0) AS sales_gmv_estimate
+  FROM d
+  GROUP BY scope_type, scope_ref, stock_filter
+)
+SELECT scope_type, scope_ref, stock_filter, ?, ?,
+  product_count, avg_price, avg_price_per_kg, discount_depth_pct,
+  min_price, max_price, price_start, price_end,
+  CASE WHEN price_start IS NOT NULL AND price_end IS NOT NULL AND price_start <> 0
+    THEN ROUND((price_end - price_start) * 100.0 / price_start, 2) END,
+  in_stock_pct, discount_sku_pct,
+  avg_rating, rating_start, rating_end,
+  CASE WHEN rating_start IS NOT NULL AND rating_end IS NOT NULL
+    THEN ROUND(rating_end - rating_start, 2) END,
+  reviews_total,
+  CASE WHEN reviews_start IS NOT NULL AND reviews_total IS NOT NULL
+    THEN reviews_total - reviews_start END,
+  sales_estimate, sales_gmv_estimate
+FROM g`,
+      params: [bounds.start, bounds.end, periodType, key],
+    },
+  ]);
 
-  const groups = new Map<string, DayPeriodRow[]>();
-  for (const row of dayRows) {
-    const groupKey = `${row.scope_type}|${row.scope_ref}|${row.stock_filter}`;
-    const bucket = groups.get(groupKey);
-    if (bucket) bucket.push(row);
-    else groups.set(groupKey, [row]);
-  }
-
-  const metrics = [...groups.values()].map(computePeriodMetrics);
-  return replacePeriod(executor, periodType, key, metrics);
+  return changes[1] ?? 0;
 }
 
 export interface RollupRangeOptions {
@@ -648,23 +656,27 @@ export async function rollupRange(
   return { dates: dates.length, dayRows, monthRows, quarterRows, yearRows };
 }
 
+// ==========================================================================
+// Движения остатков, watermark и freshness.
+// ==========================================================================
+
 /**
- * Движения остатков для реальных продаж (Мойчай: числовой stock).
- * Идемпотентно: пересчитывает движения за конкретную дату.
+ * Движения остатков для реальных продаж (Мойчай/МИФ/Гельтек:
+ * shops.has_stock_data = 1). Идемпотентно: пересчитывает движения за дату.
  *
- * У фасовок одного external_id (Мойчай) stock — общий остаток карточки,
- * поэтому движение пишем только на representative SKU (MIN id), иначе
- * один и тот же расход посчитался бы по каждой фасовке.
+ * Представитель карточки (external_id): MIN(id) среди SKU, У КОТОРЫХ
+ * ЕСТЬ численный остаток на эту дату (аудит 1.2). Раньше брался голый
+ * MIN(id) среди текущих версий: у МИФа формат paperbook пишется первым
+ * (минимальный id), но SCD-2-переиздание (новая обложка/ISBN) давало
+ * бумажной книге НОВЫЙ id — представителем становился ebook с
+ * stock = NULL, и diffStock терял все продажи бумажной книги. Новый
+ * вариант выбирает paperbook даже после переиздания; для Мойчая
+ * (остаток дублируется на все фасовки) поведение не меняется.
  *
  * Аудит 1.6: сравниваем не строго со вчерашним снимком, а с последним
- * доступным не старше DIFF_STOCK_MAX_GAP_DAYS дней — если парсер
- * пропустил карточку на день, расход не теряется. Положительная дельта
- * (пополнение склада) записывается, но в продажи не попадает
- * (фильтр quantity < 0 на уровне rollup).
- *
- * Аудит 2.2: только магазины с shops.has_stock_data = 1 — числовые
- * остатки tastycoffee выуживаются из текстовых статусов и зашумляли
- * sales_estimate / sales_gmv_estimate.
+ * доступным не старше DIFF_STOCK_MAX_GAP_DAYS дней (окно покрывает
+ * heartbeat дельта-снимков). Положительная дельта (пополнение склада)
+ * записывается, но в продажи не попадает (фильтр quantity < 0).
  */
 export async function diffStock(executor: SqlExecutor, date: string): Promise<number> {
   assertDateKey(date);
@@ -689,9 +701,11 @@ export async function diffStock(executor: SqlExecutor, date: string): Promise<nu
         AND curr.product_id = (
           SELECT MIN(p2.id)
             FROM products p2
+            JOIN daily_snapshots s2 ON s2.product_id = p2.id AND s2.date = curr.date
            WHERE p2.shop_id = p.shop_id
              AND p2.external_id = p.external_id
              AND p2.is_current = 1
+             AND s2.stock IS NOT NULL
         )`,
     [date],
   );
@@ -779,4 +793,49 @@ export async function checkShopsFreshness(
     });
   }
   return results;
+}
+
+// ==========================================================================
+// Guard пересчета (аудит бюджета D1): job_state + watermark ingest_runs.
+// ==========================================================================
+
+export async function getJobState(executor: SqlExecutor, key: string): Promise<string | null> {
+  const rows = await executor.all<{ value: string }>(
+    "SELECT value FROM job_state WHERE key = ?",
+    [key],
+  );
+  return rows[0]?.value ?? null;
+}
+
+export async function setJobState(
+  executor: SqlExecutor,
+  key: string,
+  value: string,
+): Promise<void> {
+  await executor.run(
+    `INSERT INTO job_state (key, value, updated_at)
+     VALUES (?, ?, datetime('now'))
+     ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    [key, value],
+  );
+}
+
+/**
+ * Watermark успешных чанков для payload-даты (ingest_runs.payload_date,
+ * миграция 0010): время последнего завершенного 'ok'-чанка с этой датой
+ * collected_at. По finished_at срез нельзя: хвостовые чанки прогона могут
+ * дописываться после запуска daily-задачи, а бэкфиллы носят старую
+ * payload-дату при свежем finished_at.
+ */
+export async function maxOkIngestFinishedAt(
+  executor: SqlExecutor,
+  payloadDate: string,
+): Promise<string> {
+  const rows = await executor.all<{ watermark: string }>(
+    `SELECT COALESCE(MAX(finished_at), '') AS watermark
+       FROM ingest_runs
+      WHERE status = 'ok' AND payload_date = ?`,
+    [payloadDate],
+  );
+  return rows[0]?.watermark ?? "";
 }

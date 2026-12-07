@@ -65,6 +65,21 @@ export function GmvChart({ data, realSales = false }: { data: SeriesPoint[]; rea
     );
   }
 
+  if (realSales) {
+    // Аудит 3.2: магазин с числовыми остатками (has_stock_data = 1) не
+    // показываем с модельным коридором по отзывам — только честное «нет
+    // движения за период». Раньше сюда проваливался misleading-коридор
+    // (у МИФа отзывов в данных нет — reviews_delta всегда null).
+    return (
+      <div className="flex h-[300px] flex-col items-center justify-center gap-1 text-sm text-muted-foreground">
+        <span>Нет движения числовых остатков за выбранный период.</span>
+        <span className="text-[11px]">
+          Модельный коридор по отзывам для этого магазина не используется.
+        </span>
+      </div>
+    );
+  }
+
   return (
     <ResponsiveContainer width="100%" height={300}>
       <ComposedChart data={rows} margin={{ top: 8, right: 16, bottom: 0, left: 0 }}>
