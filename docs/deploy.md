@@ -141,13 +141,15 @@ pnpm worker:deploy
 Cron Triggers задеплоятся вместе с воркером:
 
 - `30 3 * * *` — ежедневно 06:30 MSK: freshness по всем активным
-  магазинам, diff-stock и rollup day (окно пересчёта — последние 3 дня),
-  затем rollup month;
-- `0 4 * * SUN` — воскресенье 07:00 MSK: rollup quarter/year.
+  магазинам, diff-stock и **только дневной** rollup (окно пересчёта —
+  последние 3 дня), затем ротация `ingest_runs` старше 30 дней.
+
+Weekly-крон и материализация `month` / `quarter` / `year` удалены:
+дашборд агрегирует дневные строки за выбранный интервал на лету.
 
 Cron сознательно стоит после финиша ингеста GitHub Actions
-(00:10 UTC + 1–3 часа прогона): хвост прогона подхватывает окно
-пересчёта, и день не остаётся битым навсегда.
+(00:10 UTC + несколько часов прогона при 20+ магазинах): хвост прогона
+подхватывает окно пересчёта, и день не остаётся битым навсегда.
 
 > После миграций `0004`–`0007` воркер нужно передеплоить: в нём появились
 > срез `processing`, пулы `stock_filter`, цена за 1 кг, дедупликация отзывов
@@ -165,8 +167,7 @@ wrangler tail analytics-portal-worker
 pnpm exec wrangler dev -c apps/worker/wrangler.toml \
   --test-scheduled --persist-to out/worker-state --port 8787
 
-curl "http://127.0.0.1:8787/__scheduled?cron=30%203%20*%20*%20*"  # daily
-curl "http://127.0.0.1:8787/__scheduled?cron=0%204%20*%20*%20SUN"  # weekly
+curl "http://127.0.0.1:8787/__scheduled?cron=30%203%20*%20*%20*"  # daily (day-only rollup)
 ```
 
 ## 5. Секреты GitHub Actions
@@ -188,6 +189,11 @@ Workflow: `.github/workflows/ingest.yml`.
 - Ручной запуск: **Actions → Ingest shops → Run workflow**.
   Поле `shop` — `all` или один магазин; `limit` — тестовый прогон
   (например, `5`); пусто = полный прогон с правом делистинга.
+  Флаг `force_full` отключает клиентский дельта-кэш и отправляет все SKU.
+- Дельта-кэш: `actions/cache@v4` хранит `.cache/state-<shop>.json.gz`
+  (`sku → { h, d }`). Неизменные SKU с heartbeat моложе 6 дней не
+  отправляются; state обновляется только после `200 OK`. 1-го числа
+  каждого месяца `--force-full` включается автоматически.
 
 ## 6. Проверка после деплоя
 
@@ -239,7 +245,6 @@ pnpm db:query:remote --command "SELECT period_type, period_key, scope_type, COUN
 
 ```bash
 pnpm rollup --from 2026-12-01 --to 2026-12-31
-pnpm rollup --from 2026-12-01 --to 2026-12-31 --type month
 ```
 
 CLI работает с локальной D1 (`apps/web/.wrangler/...`) или с файлом `--db`.
@@ -263,11 +268,11 @@ curl "http://127.0.0.1:8789/__scheduled?cron=30%203%20*%20*%20*"
 pnpm rollup --from <первый день данных> --to <сегодня>   # локальная D1
 ```
 
-Для прод-базы — scheduled handler с `--remote` (день/месяц) и weekly
-handler для quarter/year:
+Для прод-базы — тот же scheduled handler с `--remote` (только дневные
+сводки):
 
 ```bash
-curl "http://127.0.0.1:8789/__scheduled?cron=0%204%20*%20*%20SUN"
+curl "http://127.0.0.1:8789/__scheduled?cron=30%203%20*%20*%20*"
 ```
 
 Для ручного SQL-бэкфилла используйте `wrangler d1 execute --remote`.

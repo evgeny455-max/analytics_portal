@@ -15,7 +15,7 @@ import { formatPeriodKey } from "@/lib/format";
 import { requireSession } from "@/lib/require-session";
 import { getDashboardData } from "@/lib/queries/dashboard";
 import { getProductList, parseProductListParams } from "@/lib/queries/products";
-import { DIMENSION_LABELS, PERIOD_LABELS } from "@/lib/queries/types";
+import { DIMENSION_LABELS } from "@/lib/queries/types";
 
 export const dynamic = "force-dynamic";
 
@@ -45,8 +45,9 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
     dimension: flat.dimension,
     value: flat.value,
     stock: flat.stock_scope,
-    period: flat.period,
-    key: flat.key,
+    from: flat.from,
+    to: flat.to,
+    preset: flat.preset,
   });
 
   if (!dashboard) {
@@ -72,7 +73,7 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
 
   const scopeDescription = `${DIMENSION_LABELS[dashboard.dimension]} · ${dashboard.scopeLabel} · ${
     dashboard.stockLabel
-  } · ${PERIOD_LABELS[dashboard.periodType]} ${formatPeriodKey(dashboard.periodKey)}`;
+  } · ${formatPeriodKey(dashboard.from)} — ${formatPeriodKey(dashboard.to)}`;
 
   return (
     <main className="container space-y-4 py-6">
@@ -109,9 +110,9 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
         dimension={dashboard.dimension}
         value={dashboard.value}
         stockFilter={dashboard.stockFilter}
-        periodType={dashboard.periodType}
-        periodKey={dashboard.periodKey}
-        periodKeys={dashboard.periodKeys}
+        from={dashboard.from}
+        to={dashboard.to}
+        preset={dashboard.preset}
         searchParams={flat}
       />
 
@@ -125,7 +126,7 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
             <CardTitle>Цена и скидки</CardTitle>
             <CardDescription>
               Средняя цена (левая ось), доля SKU со скидкой и средняя глубина скидки
-              (правая ось) по периодам.
+              (правая ось) по дням выбранного интервала.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -185,8 +186,9 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
               : DIMENSION_LABELS[dashboard.dimension].toLowerCase()}
           </CardTitle>
           <CardDescription>
-            Мультилинейный график по всем значениям выбранного разреза (для регионов — топ-8).
-            Метрика переключается над графиком. Период: {formatPeriodKey(dashboard.periodKey)}.
+            Мультилинейный график по всем значениям выбранного разреза (топ-8).
+            Метрика переключается над графиком. Интервал:{" "}
+            {formatPeriodKey(dashboard.from)} — {formatPeriodKey(dashboard.to)}.
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -212,7 +214,7 @@ export default async function DashboardPage({ searchParams }: HomePageProps) {
               params={{ shopSlug: dashboard.shop.slug, ...listParams }}
               data={productList}
               searchParams={flat}
-              dashboardScope={`${dashboard.scopeLabel}, ${formatPeriodKey(dashboard.periodKey)}`}
+              dashboardScope={`${dashboard.scopeLabel}, ${formatPeriodKey(dashboard.from)} — ${formatPeriodKey(dashboard.to)}`}
             />
           ) : (
             <p className="text-sm text-muted-foreground">Не удалось загрузить товары.</p>

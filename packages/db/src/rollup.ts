@@ -1,9 +1,6 @@
 import {
   SNAPSHOT_CARRY_WINDOW_DAYS,
   SNAPSHOT_HEARTBEAT_DAYS,
-  periodBounds,
-  periodKey,
-  type PeriodType,
 } from "@analytics/shared";
 import type { SqlExecutor, SqlParam, SqlStatement } from "./executor";
 
@@ -15,7 +12,8 @@ export type ScopeType =
   | "caffeine"
   | "roast"
   | "processing";
-export type AggregatedPeriodType = PeriodType;
+/** Сверхлёгкая архитектура: материализуем только дневные сводки. */
+export type AggregatedPeriodType = "day";
 
 export type StockFilter = "all" | "in_stock" | "out_of_stock";
 export const STOCK_FILTERS: readonly StockFilter[] = ["all", "in_stock", "out_of_stock"];
@@ -92,12 +90,12 @@ function round2(value: number | null): number | null {
   return value == null ? null : Math.round(value * 100) / 100;
 }
 
-function metricParams(row: MetricRow, periodType: AggregatedPeriodType, key: string): SqlParam[] {
+function metricParams(row: MetricRow, key: string): SqlParam[] {
   return [
     row.scopeType,
     row.scopeRef,
     row.stockFilter,
-    periodType,
+    "day",
     key,
     row.productCount,
     row.avgPrice,
@@ -121,21 +119,20 @@ function metricParams(row: MetricRow, periodType: AggregatedPeriodType, key: str
   ];
 }
 
-async function replacePeriod(
+async function replaceDay(
   executor: SqlExecutor,
-  periodType: AggregatedPeriodType,
   key: string,
   rows: MetricRow[],
 ): Promise<number> {
-  // Аудит C2: один batch вместо N отдельных run() — 1 subrequest на период
+  // Аудит C2: один batch вместо N отдельных run() — 1 subrequest на день
   const statements: SqlStatement[] = [
     {
-      sql: "DELETE FROM aggregated_metrics WHERE period_type = ? AND period_key = ?",
-      params: [periodType, key],
+      sql: "DELETE FROM aggregated_metrics WHERE period_type = 'day' AND period_key = ?",
+      params: [key],
     },
   ];
   for (const row of rows) {
-    statements.push({ sql: INSERT_SQL, params: metricParams(row, periodType, key) });
+    statements.push({ sql: INSERT_SQL, params: metricParams(row, key) });
   }
   await executor.batch(statements);
   return rows.length;
@@ -160,28 +157,6 @@ export function enumerateDates(from: string, to: string): string[] {
     cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
   return dates;
-}
-
-export interface CoveredPeriods {
-  months: string[];
-  quarters: string[];
-  years: string[];
-}
-
-export function periodsCovered(from: string, to: string): CoveredPeriods {
-  const months = new Set<string>();
-  const quarters = new Set<string>();
-  const years = new Set<string>();
-  for (const date of enumerateDates(from, to)) {
-    months.add(periodKey("month", date));
-    quarters.add(periodKey("quarter", date));
-    years.add(periodKey("year", date));
-  }
-  return {
-    months: [...months].sort(),
-    quarters: [...quarters].sort(),
-    years: [...years].sort(),
-  };
 }
 
 // ==========================================================================
@@ -499,161 +474,29 @@ export async function rollupDay(executor: SqlExecutor, date: string): Promise<nu
     }
   }
 
-  return replacePeriod(executor, "day", date, rows);
+  return replaceDay(executor, date, rows);
 }
 
 // ==========================================================================
-// Уровень B: дни -> месяц/квартал/год. SQL-агрегация (аудит CPU Free: 10 мс).
+// Backfill: только дневные сводки. Месяц/квартал/год материализованно
+// больше не считаются — дашборд агрегирует дни на лету (packages/shared).
 // ==========================================================================
-
-/** Средневзвешенное по product_count (паритет weightedAverage из JS). */
-function periodWeighted(column: string, round: boolean): string {
-  const expr =
-    `SUM(${column} * product_count) / ` +
-    `NULLIF(SUM(CASE WHEN ${column} IS NOT NULL THEN product_count END), 0)`;
-  return round ? `ROUND(${expr}, 2)` : expr;
-}
-
-/**
- * Уровень B: дневные сводки → метрики месяца/квартала/года.
- *
- * Аудит CPU воркера (Free: 10 мс/вызов): раньше rollupPeriod вычитывал ВСЕ
- * day-строки периода в JS (на 8 магазинах год = ~220 тыс. строк / ~27 МБ
- * JSON — гарантированный превышение CPU и памяти воркера уже на квартале)
- * и агрегировал циклом computePeriodMetrics. Теперь весь расчет — один
- * INSERT ... SELECT внутри D1: JS не каса́ется строк, батч из DELETE+INSERT
- * = 1 subrequest. Семантика сохранена: взвешенные средние по product_count,
- * price_start/end и reviews_total по первому/последнему дню (ROW_NUMBER),
- * sales_* суммируются, null-пропуски как в weightedAverage.
- */
-export async function rollupPeriod(
-  executor: SqlExecutor,
-  periodType: Exclude<PeriodType, "day">,
-  key: string,
-): Promise<number> {
-  const bounds = periodBounds(periodType, key);
-
-  const changes = await executor.batch([
-    {
-      sql: "DELETE FROM aggregated_metrics WHERE period_type = ? AND period_key = ?",
-      params: [periodType, key],
-    },
-    {
-      sql: `INSERT INTO aggregated_metrics (
-  scope_type, scope_ref, stock_filter, period_type, period_key,
-  product_count, avg_price, avg_price_per_kg, discount_depth_pct,
-  min_price, max_price, price_start, price_end, price_change_pct,
-  in_stock_pct, discount_sku_pct,
-  avg_rating, rating_start, rating_end, rating_delta,
-  reviews_total, reviews_delta, sales_estimate, sales_gmv_estimate
-)
-WITH d AS (
-  SELECT scope_type, scope_ref, stock_filter, period_key, product_count,
-         avg_price, avg_price_per_kg, discount_depth_pct, min_price, max_price,
-         in_stock_pct, discount_sku_pct, avg_rating, reviews_total,
-         sales_estimate, sales_gmv_estimate,
-         ROW_NUMBER() OVER (PARTITION BY scope_type, scope_ref, stock_filter
-                            ORDER BY period_key ASC) AS rn_first,
-         ROW_NUMBER() OVER (PARTITION BY scope_type, scope_ref, stock_filter
-                            ORDER BY period_key DESC) AS rn_last
-    FROM aggregated_metrics
-   WHERE period_type = 'day' AND period_key BETWEEN ? AND ?
-),
-g AS (
-  SELECT
-    scope_type, scope_ref, stock_filter,
-    MAX(product_count) AS product_count,
-    ${periodWeighted("avg_price", false)} AS avg_price,
-    ${periodWeighted("avg_price_per_kg", true)} AS avg_price_per_kg,
-    ${periodWeighted("discount_depth_pct", true)} AS discount_depth_pct,
-    MIN(min_price) AS min_price,
-    MAX(max_price) AS max_price,
-    MAX(CASE WHEN rn_first = 1 THEN avg_price END) AS price_start,
-    MAX(CASE WHEN rn_last = 1 THEN avg_price END) AS price_end,
-    ${periodWeighted("in_stock_pct", true)} AS in_stock_pct,
-    ${periodWeighted("discount_sku_pct", true)} AS discount_sku_pct,
-    ${periodWeighted("avg_rating", true)} AS avg_rating,
-    MAX(CASE WHEN rn_first = 1 THEN avg_rating END) AS rating_start,
-    MAX(CASE WHEN rn_last = 1 THEN avg_rating END) AS rating_end,
-    MAX(CASE WHEN rn_last = 1 THEN reviews_total END) AS reviews_total,
-    MAX(CASE WHEN rn_first = 1 THEN reviews_total END) AS reviews_start,
-    COALESCE(SUM(sales_estimate), 0) AS sales_estimate,
-    COALESCE(SUM(sales_gmv_estimate), 0) AS sales_gmv_estimate
-  FROM d
-  GROUP BY scope_type, scope_ref, stock_filter
-)
-SELECT scope_type, scope_ref, stock_filter, ?, ?,
-  product_count, avg_price, avg_price_per_kg, discount_depth_pct,
-  min_price, max_price, price_start, price_end,
-  CASE WHEN price_start IS NOT NULL AND price_end IS NOT NULL AND price_start <> 0
-    THEN ROUND((price_end - price_start) * 100.0 / price_start, 2) END,
-  in_stock_pct, discount_sku_pct,
-  avg_rating, rating_start, rating_end,
-  CASE WHEN rating_start IS NOT NULL AND rating_end IS NOT NULL
-    THEN ROUND(rating_end - rating_start, 2) END,
-  reviews_total,
-  CASE WHEN reviews_start IS NOT NULL AND reviews_total IS NOT NULL
-    THEN reviews_total - reviews_start END,
-  sales_estimate, sales_gmv_estimate
-FROM g`,
-      params: [bounds.start, bounds.end, periodType, key],
-    },
-  ]);
-
-  return changes[1] ?? 0;
-}
-
-export interface RollupRangeOptions {
-  includeDays?: boolean;
-  includeMonths?: boolean;
-  includeQuarters?: boolean;
-  includeYears?: boolean;
-}
 
 export interface RollupRangeResult {
   dates: number;
   dayRows: number;
-  monthRows: number;
-  quarterRows: number;
-  yearRows: number;
 }
 
-/** Backfill: дни из снимков, затем месяцы/кварталы/годы из дневных сводок. */
+/** Backfill: последовательно пересчитывает дневные сводки диапазона. */
 export async function rollupRange(
   executor: SqlExecutor,
   from: string,
   to: string,
-  options: RollupRangeOptions = {},
 ): Promise<RollupRangeResult> {
-  const opts = {
-    includeDays: true,
-    includeMonths: true,
-    includeQuarters: true,
-    includeYears: true,
-    ...options,
-  };
   const dates = enumerateDates(from, to);
-  const covered = periodsCovered(from, to);
-
   let dayRows = 0;
-  if (opts.includeDays) {
-    for (const date of dates) dayRows += await rollupDay(executor, date);
-  }
-
-  let monthRows = 0;
-  if (opts.includeMonths) {
-    for (const key of covered.months) monthRows += await rollupPeriod(executor, "month", key);
-  }
-  let quarterRows = 0;
-  if (opts.includeQuarters) {
-    for (const key of covered.quarters) quarterRows += await rollupPeriod(executor, "quarter", key);
-  }
-  let yearRows = 0;
-  if (opts.includeYears) {
-    for (const key of covered.years) yearRows += await rollupPeriod(executor, "year", key);
-  }
-
-  return { dates: dates.length, dayRows, monthRows, quarterRows, yearRows };
+  for (const date of dates) dayRows += await rollupDay(executor, date);
+  return { dates: dates.length, dayRows };
 }
 
 // ==========================================================================

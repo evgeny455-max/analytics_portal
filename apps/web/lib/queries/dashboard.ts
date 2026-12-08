@@ -1,4 +1,11 @@
-import { periodKey, PERIOD_TYPES, type PeriodType } from "@analytics/shared";
+import {
+  addDays,
+  deriveReviewsDeltas,
+  resolveRange,
+  summarizeDailyRange,
+  type RangePreset,
+  type ResolvedRange,
+} from "@analytics/shared";
 import { getDb, type D1Database } from "@/lib/d1";
 import { parseLegalInfo } from "@/lib/legal";
 import {
@@ -30,25 +37,19 @@ export interface DashboardParams {
   dimension?: string;
   value?: string;
   stock?: string;
-  period?: string;
-  key?: string;
+  from?: string;
+  to?: string;
+  preset?: string;
 }
 
-const SERIES_LIMIT: Record<PeriodType, number> = {
-  day: 30,
-  month: 18,
-  quarter: 10,
-  year: 8,
-};
-
+/**
+ * Мультилинии по разрезу: до 8 значений (регионы — топ-8, остальные
+ * разрезы обычно не длиннее). Даже на годовом интервале это ~8×366 строк.
+ */
 const MULTI_SERIES_LIMIT = 8;
 
 function parseDimension(value: string | undefined): Dimension {
   return DIMENSIONS.includes(value as Dimension) ? (value as Dimension) : "shop";
-}
-
-function parsePeriodType(value: string | undefined): PeriodType {
-  return PERIOD_TYPES.includes(value as PeriodType) ? (value as PeriodType) : "day";
 }
 
 function parseStockFilter(value: string | undefined): StockScopeFilter {
@@ -61,137 +62,82 @@ function num(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-async function fetchPeriodKeys(
+/**
+ * Дневные строки выбранного среза за интервал. Один запрос, не более 366
+ * строк (365 дней интервала + базовый день для дельты отзывов).
+ */
+async function fetchDayRows(
   db: D1Database,
   scopeType: string,
   scopeRef: string,
   stockFilter: StockScopeFilter,
-  periodType: PeriodType,
-): Promise<string[]> {
+  from: string,
+  to: string,
+): Promise<MetricRow[]> {
   const result = await db
     .prepare(
-      `SELECT DISTINCT period_key
-         FROM aggregated_metrics
-        WHERE scope_type = ? AND scope_ref = ? AND stock_filter = ? AND period_type = ?
-        ORDER BY period_key DESC
-        LIMIT 60`,
-    )
-    .bind(scopeType, scopeRef, stockFilter, periodType)
-    .all<{ period_key: string }>();
-  return (result.results ?? []).map((row) => row.period_key);
-}
-
-async function fetchMetricRow(
-  db: D1Database,
-  scopeType: string,
-  scopeRef: string,
-  stockFilter: StockScopeFilter,
-  periodType: PeriodType,
-  periodKeyValue: string,
-): Promise<MetricRow | null> {
-  return (
-    (await db
-      .prepare(
-        `SELECT *
-           FROM aggregated_metrics
-          WHERE scope_type = ? AND scope_ref = ? AND stock_filter = ?
-            AND period_type = ? AND period_key = ?
-          LIMIT 1`,
-      )
-      .bind(scopeType, scopeRef, stockFilter, periodType, periodKeyValue)
-      .first<MetricRow>()) ?? null
-  );
-}
-
-async function fetchPreviousMetricRow(
-  db: D1Database,
-  scopeType: string,
-  scopeRef: string,
-  stockFilter: StockScopeFilter,
-  periodType: PeriodType,
-  beforeKey: string,
-): Promise<MetricRow | null> {
-  return (
-    (await db
-      .prepare(
-        `SELECT *
-           FROM aggregated_metrics
-          WHERE scope_type = ? AND scope_ref = ? AND stock_filter = ?
-            AND period_type = ? AND period_key < ?
-          ORDER BY period_key DESC
-          LIMIT 1`,
-      )
-      .bind(scopeType, scopeRef, stockFilter, periodType, beforeKey)
-      .first<MetricRow>()) ?? null
-  );
-}
-
-async function fetchSeries(
-  db: D1Database,
-  scopeType: string,
-  scopeRef: string,
-  stockFilter: StockScopeFilter,
-  periodType: PeriodType,
-  upToKey: string,
-): Promise<SeriesPoint[]> {
-  const result = await db
-    .prepare(
-      `SELECT period_key, avg_price, avg_price_per_kg, discount_sku_pct, discount_depth_pct,
-              in_stock_pct, reviews_total, reviews_delta, product_count, avg_rating,
-              sales_estimate, sales_gmv_estimate
+      `SELECT *
          FROM aggregated_metrics
         WHERE scope_type = ? AND scope_ref = ? AND stock_filter = ?
-          AND period_type = ? AND period_key <= ?
-        ORDER BY period_key DESC
-        LIMIT ?`,
+          AND period_type = 'day' AND period_key BETWEEN ? AND ?
+        ORDER BY period_key ASC`,
     )
-    .bind(scopeType, scopeRef, stockFilter, periodType, upToKey, SERIES_LIMIT[periodType])
-    .all<{
-      period_key: string;
-      avg_price: number | null;
-      avg_price_per_kg: number | null;
-      discount_sku_pct: number | null;
-      discount_depth_pct: number | null;
-      in_stock_pct: number | null;
-      reviews_total: number | null;
-      reviews_delta: number | null;
-      product_count: number;
-      avg_rating: number | null;
-      sales_estimate: number | null;
-      sales_gmv_estimate: number | null;
-    }>();
+    .bind(scopeType, scopeRef, stockFilter, from, to)
+    .all<MetricRow>();
+  return result.results ?? [];
+}
 
-  const rows = (result.results ?? []).reverse();
-  const points: SeriesPoint[] = [];
-  for (let index = 0; index < rows.length; index += 1) {
-    const row = rows[index]!;
-    const previous = index > 0 ? rows[index - 1]! : null;
-    const rawDelta = num(row.reviews_delta);
-    const derivedDelta =
-      previous && num(row.reviews_total) != null && num(previous.reviews_total) != null
-        ? (num(row.reviews_total) as number) - (num(previous.reviews_total) as number)
-        : null;
-    const salesEstimate = num(row.sales_estimate);
-    const salesGmv = num(row.sales_gmv_estimate);
-    const avgPricePerKg = num(row.avg_price_per_kg);
-    points.push({
-      periodKey: row.period_key,
-      avgPrice: num(row.avg_price),
-      avgPricePerKg,
-      discountSkuPct: num(row.discount_sku_pct),
-      // Аудит 1.3: глубина скидки читается из витрины, а не сканирует
-      // daily_snapshots за весь период (~5M rows read на годовом периоде).
-      discountDepthPct: num(row.discount_depth_pct),
-      inStockPct: num(row.in_stock_pct),
-      reviewsTotal: num(row.reviews_total),
-      reviewsDelta: rawDelta != null && rawDelta !== 0 ? rawDelta : derivedDelta,
-      productCount: Number(row.product_count ?? 0),
-      avgRating: num(row.avg_rating),
-      salesEstimate,
-      salesGmv: salesGmv != null && salesGmv > 0 ? salesGmv : null,
-    });
-  }
-  return points;
+function buildSeries(rows: MetricRow[], baseline: MetricRow | null): SeriesPoint[] {
+  const deltas = deriveReviewsDeltas(rows, baseline);
+  return rows.map((row, index) => ({
+    periodKey: row.period_key,
+    avgPrice: num(row.avg_price),
+    avgPricePerKg: num(row.avg_price_per_kg),
+    discountSkuPct: num(row.discount_sku_pct),
+    discountDepthPct: num(row.discount_depth_pct),
+    inStockPct: num(row.in_stock_pct),
+    reviewsTotal: num(row.reviews_total),
+    reviewsDelta: deltas[index] ?? null,
+    productCount: Number(row.product_count ?? 0),
+    avgRating: num(row.avg_rating),
+    salesEstimate: num(row.sales_estimate),
+    salesGmv: num(row.sales_gmv_estimate),
+  }));
+}
+
+function buildKpi(
+  scopeType: string,
+  scopeRef: string,
+  range: ResolvedRange,
+  summary: ReturnType<typeof summarizeDailyRange>,
+): KpiSummary {
+  const delta = summary.reviewsDelta != null && summary.reviewsDelta > 0 ? summary.reviewsDelta : null;
+  const avgPrice = summary.avgPrice;
+  return {
+    scopeType,
+    scopeRef,
+    from: range.from,
+    to: range.to,
+    rangeDays: range.rangeDays,
+    productCount: summary.productCount,
+    inStockPct: summary.inStockPct,
+    avgPrice,
+    avgPricePerKg: summary.avgPricePerKg,
+    priceChangePct: summary.priceChangePct,
+    discountSkuPct: summary.discountSkuPct,
+    discountDepthPct: summary.discountDepthPct,
+    avgRating: summary.avgRating,
+    ratingDelta: summary.ratingDelta,
+    reviewsTotal: summary.reviewsTotal,
+    reviewsDelta: summary.reviewsDelta,
+    gmvLow: delta != null && avgPrice != null ? delta * 50 * avgPrice : null,
+    gmvHigh: delta != null && avgPrice != null ? delta * 85 * avgPrice : null,
+    salesEstimate: summary.salesEstimate,
+    salesGmv:
+      summary.salesGmvEstimate != null && summary.salesGmvEstimate > 0
+        ? summary.salesGmvEstimate
+        : null,
+  };
 }
 
 interface MultiSeriesRow {
@@ -212,25 +158,24 @@ interface MultiSeriesRow {
 async function fetchMultiSeries(
   db: D1Database,
   dimension: Dimension,
-  periodType: PeriodType,
-  upToKey: string,
+  from: string,
+  to: string,
   stockFilter: StockScopeFilter,
   categories: CategoryOption[],
 ): Promise<MultiSeriesData> {
   const scopeType = dimension === "shop" ? "category" : dimension;
-  // Регионы — топ-8, остальные разрезы показываем целиком (обжарка,
-  // обработка, кофеин обычно дают < 10 значений).
-  const limit = scopeType === "region" ? MULTI_SERIES_LIMIT : 20;
 
   const topResult = await db
     .prepare(
-      `SELECT scope_ref, product_count
+      `SELECT scope_ref, MAX(product_count) AS product_count
          FROM aggregated_metrics
-        WHERE scope_type = ? AND period_type = ? AND period_key = ? AND stock_filter = ?
+        WHERE scope_type = ? AND stock_filter = ? AND period_type = 'day'
+          AND period_key BETWEEN ? AND ?
+        GROUP BY scope_ref
         ORDER BY product_count DESC
         LIMIT ?`,
     )
-    .bind(scopeType, periodType, upToKey, stockFilter, limit)
+    .bind(scopeType, stockFilter, from, to, MULTI_SERIES_LIMIT)
     .all<{ scope_ref: string; product_count: number }>();
 
   const topRefs = (topResult.results ?? []).map((row) => row.scope_ref);
@@ -242,7 +187,7 @@ async function fetchMultiSeries(
       ? categories
           .filter((category) => topSet.has(String(category.id)))
           .map((category) => String(category.id))
-      : topRefs.slice(0, limit);
+      : topRefs.slice(0, MULTI_SERIES_LIMIT);
   if (refs.length === 0) return { periods: [], lines: [] };
 
   const placeholders = refs.map(() => "?").join(", ");
@@ -252,25 +197,22 @@ async function fetchMultiSeries(
               avg_rating, reviews_delta, reviews_total, product_count,
               sales_estimate, sales_gmv_estimate
          FROM aggregated_metrics
-        WHERE scope_type = ? AND stock_filter = ? AND period_type = ?
-          AND period_key <= ?
+        WHERE scope_type = ? AND stock_filter = ? AND period_type = 'day'
+          AND period_key BETWEEN ? AND ?
           AND scope_ref IN (${placeholders})
         ORDER BY period_key ASC`,
     )
-    .bind(scopeType, stockFilter, periodType, upToKey, ...refs)
+    .bind(scopeType, stockFilter, from, to, ...refs)
     .all<MultiSeriesRow>();
 
   const rows = seriesResult.results ?? [];
-  const allPeriods = [...new Set(rows.map((row) => row.period_key))].sort();
-  const periods = allPeriods.slice(-SERIES_LIMIT[periodType]);
-  const periodSet = new Set(periods);
+  const periods = [...new Set(rows.map((row) => row.period_key))].sort();
 
   const categoryLabels = new Map(
     categories.map((category) => [String(category.id), category.label]),
   );
   const byRef = new Map<string, Map<string, MultiSeriesRow>>();
   for (const row of rows) {
-    if (!periodSet.has(row.period_key)) continue;
     const bucket = byRef.get(row.scope_ref) ?? new Map<string, MultiSeriesRow>();
     bucket.set(row.period_key, row);
     byRef.set(row.scope_ref, bucket);
@@ -278,7 +220,8 @@ async function fetchMultiSeries(
 
   const lines: MultiSeriesLine[] = refs.map((ref) => {
     const bucket = byRef.get(ref) ?? new Map<string, MultiSeriesRow>();
-    const points: MultiSeriesPoint[] = periods.map((key, index) => {
+    let previousReviews: number | null = null;
+    const points: MultiSeriesPoint[] = periods.map((key) => {
       const row = bucket.get(key);
       if (!row) {
         return {
@@ -295,13 +238,15 @@ async function fetchMultiSeries(
           salesGmv: null,
         };
       }
-      const previousKey = index > 0 ? periods[index - 1] : null;
-      const previous = previousKey ? bucket.get(previousKey) : null;
-      const rawDelta = num(row.reviews_delta);
-      const derivedDelta =
-        previous && num(row.reviews_total) != null && num(previous.reviews_total) != null
-          ? (num(row.reviews_total) as number) - (num(previous.reviews_total) as number)
-          : null;
+      const total = num(row.reviews_total);
+      const explicit = num(row.reviews_delta);
+      const delta =
+        previousReviews != null && total != null
+          ? total - previousReviews
+          : explicit != null && explicit !== 0
+            ? explicit
+            : null;
+      if (total != null) previousReviews = total;
       return {
         periodKey: key,
         avgPrice: num(row.avg_price),
@@ -309,8 +254,8 @@ async function fetchMultiSeries(
         inStockPct: num(row.in_stock_pct),
         discountSkuPct: num(row.discount_sku_pct),
         avgRating: num(row.avg_rating),
-        reviewsDelta: rawDelta != null && rawDelta !== 0 ? rawDelta : derivedDelta,
-        reviewsTotal: num(row.reviews_total),
+        reviewsDelta: delta,
+        reviewsTotal: total,
         productCount: Number(row.product_count ?? 0),
         salesEstimate: num(row.sales_estimate),
         salesGmv: num(row.sales_gmv_estimate),
@@ -324,49 +269,6 @@ async function fetchMultiSeries(
   });
 
   return { periods, lines };
-}
-
-function buildKpi(
-  row: MetricRow | null,
-  previous: MetricRow | null,
-  periodKeyValue: string,
-): KpiSummary {
-  const reviewsTotal = num(row?.reviews_total);
-  const previousReviews = num(previous?.reviews_total);
-  const reportedDelta = num(row?.reviews_delta);
-  const reviewsDelta =
-    reportedDelta != null && reportedDelta !== 0
-      ? reportedDelta
-      : reviewsTotal != null && previousReviews != null
-        ? reviewsTotal - previousReviews
-        : reportedDelta;
-
-  const avgPrice = num(row?.avg_price);
-  const avgPricePerKg = num(row?.avg_price_per_kg);
-  const salesEstimate = num(row?.sales_estimate);
-  const salesGmvEstimate = num(row?.sales_gmv_estimate);
-  const delta = reviewsDelta != null && reviewsDelta > 0 ? reviewsDelta : null;
-  return {
-    scopeType: row?.scope_type ?? "shop",
-    scopeRef: row?.scope_ref ?? "",
-    periodKey: row?.period_key ?? periodKeyValue,
-    previousPeriodKey: previous?.period_key ?? null,
-    productCount: Number(row?.product_count ?? 0),
-    inStockPct: num(row?.in_stock_pct),
-    avgPrice,
-    avgPricePerKg,
-    priceChangePct: num(row?.price_change_pct),
-    discountSkuPct: num(row?.discount_sku_pct),
-    discountDepthPct: num(row?.discount_depth_pct),
-    avgRating: num(row?.avg_rating),
-    ratingDelta: num(row?.rating_delta),
-    reviewsTotal,
-    reviewsDelta,
-    gmvLow: delta != null && avgPrice != null ? delta * 50 * avgPrice : null,
-    gmvHigh: delta != null && avgPrice != null ? delta * 85 * avgPrice : null,
-    salesEstimate,
-    salesGmv: salesGmvEstimate != null && salesGmvEstimate > 0 ? salesGmvEstimate : null,
-  };
 }
 
 function resolveDimension(
@@ -411,7 +313,12 @@ function resolveDimension(
 
 /**
  * Полный срез данных для BI-дашборда: KPI, временные ряды, мультилинии
- * по разрезу и досье юрлица. Все запросы идут в D1 на каждый запрос страницы.
+ * по разрезу и досье юрлица.
+ *
+ * Сверхлёгкая архитектура: из D1 читаются только day-строки выбранного
+ * интервала (≤366 на срез); KPI и серии считаются на лету
+ * (packages/shared/src/range.ts). Месяц/квартал/год больше не существуют
+ * в aggregated_metrics.
  */
 export async function getDashboardData(
   params: DashboardParams,
@@ -436,28 +343,34 @@ export async function getDashboardData(
   const scopeLabel = resolved.label;
 
   const stockFilter = parseStockFilter(params.stock);
-  const periodType = parsePeriodType(params.period);
-  let periodKeys = await fetchPeriodKeys(db, scopeType, scopeRef, stockFilter, periodType);
+  const range = resolveRange({ from: params.from, to: params.to, preset: params.preset });
 
-  // Если для выбранного среза/пула ещё нет rollup-строк — показываем магазин
+  // Базовая строка (день до интервала) нужна только для дельты отзывов
+  // первого дня; в KPI/серии она не попадает.
+  const baselineKey = addDays(range.from, -1);
+  let raw = await fetchDayRows(db, scopeType, scopeRef, stockFilter, baselineKey, range.to);
+  let rows = raw.filter((row) => row.period_key >= range.from);
+
+  // Если для выбранного среза/пула ещё нет day-строк — показываем магазин
   // целиком, но оставляем подпись выбранного среза.
-  if (periodKeys.length === 0 && scopeType !== "shop") {
+  if (rows.length === 0 && scopeType !== "shop") {
     scopeType = "shop";
     scopeRef = String(shop.id);
-    periodKeys = await fetchPeriodKeys(db, scopeType, scopeRef, stockFilter, periodType);
+    raw = await fetchDayRows(db, scopeType, scopeRef, stockFilter, baselineKey, range.to);
+    rows = raw.filter((row) => row.period_key >= range.from);
   }
 
-  const periodKeyValue =
-    params.key && periodKeys.includes(params.key)
-      ? params.key
-      : (periodKeys[0] ?? periodKey(periodType, new Date().toISOString().slice(0, 10)));
+  const baseline = raw.find((row) => row.period_key === baselineKey) ?? null;
+  const summary = summarizeDailyRange(rows, baseline);
 
-  const [row, previous, series, multiSeries] = await Promise.all([
-    fetchMetricRow(db, scopeType, scopeRef, stockFilter, periodType, periodKeyValue),
-    fetchPreviousMetricRow(db, scopeType, scopeRef, stockFilter, periodType, periodKeyValue),
-    fetchSeries(db, scopeType, scopeRef, stockFilter, periodType, periodKeyValue),
-    fetchMultiSeries(db, dimension, periodType, periodKeyValue, stockFilter, categories),
-  ]);
+  const multiSeries = await fetchMultiSeries(
+    db,
+    dimension,
+    range.from,
+    range.to,
+    stockFilter,
+    categories,
+  );
 
   return {
     shop,
@@ -469,12 +382,13 @@ export async function getDashboardData(
     value: resolved.value,
     stockFilter,
     stockLabel: STOCK_SCOPE_LABELS[stockFilter],
-    periodType,
-    periodKey: periodKeyValue,
-    periodKeys,
+    from: range.from,
+    to: range.to,
+    preset: range.preset as RangePreset,
+    rangeDays: range.rangeDays,
     scopeLabel,
-    kpi: buildKpi(row, previous, periodKeyValue),
-    series,
+    kpi: buildKpi(scopeType, scopeRef, range, summary),
+    series: buildSeries(rows, baseline),
     multiSeries,
     legal: parseLegalInfo(shop.legal_info),
     generatedAt: new Date().toISOString(),

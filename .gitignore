@@ -13,6 +13,9 @@ out/
 .wrangler/
 .dev.vars
 
+# Ingest delta-cache (GitHub Actions state-*.json.gz)
+.cache/
+
 # Editor / OS
 .DS_Store
 .idea/

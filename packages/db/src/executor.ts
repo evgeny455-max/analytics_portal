@@ -14,8 +14,8 @@ export interface SqlExecutor {
    * против лимита subrequests (Free: 50/invocation).
    *
    * Возвращает число измененных строк ПО КАЖДОМУ стейтменту —
-   * SQL-агрегация периодов (rollupPeriod) считает результатом
-   * changes INSERT-стейтмента, не вычитывая строки в JS.
+   * дневной rollup считает результатом changes INSERT-стейтмента,
+   * не вычитывая строки в JS.
    */
   batch(statements: SqlStatement[]): Promise<number[]>;
 }

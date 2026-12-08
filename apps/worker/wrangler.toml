@@ -1,4 +1,4 @@
-# Cron-воркер: freshness, diff-stock и rollup.
+# Cron-воркер: freshness, diff-stock и дневной rollup.
 # database_id — заглушка для локальной разработки; в проде подставить
 # тот же ID, что и в apps/web/wrangler.toml (см. docs/deploy.md).
 
@@ -12,12 +12,13 @@ database_name = "analytics-db"
 database_id = "4c3a1c94-3606-4c62-b367-9e71a7c20b80"
 
 [triggers]
-# Сознательно позже финиша ингеста GitHub Actions (00:10 UTC + 1–3 ч):
-# daily пересчитывает окно из последних 3 дней, так что чанки хвоста
-# прогона не портят витрину навсегда.
+# Сознательно позже финиша ингеста GitHub Actions (00:10 UTC + несколько часов
+# при 20+ магазинах): daily пересчитывает окно из последних 3 дней, так что
+# чанки хвоста прогона не портят витрину навсегда.
+# Сверхлёгкая архитектура: только дневные сводки (period_type = 'day').
+# Месяц/квартал/год не материализуются — weekly-крон удалён.
 crons = [
-  "30 3 * * *",  # ежедневно 06:30 MSK: freshness всех магазинов + diff-stock + rollup день (окно 3 дн.)/месяц
-  "0 4 * * SUN"  # воскресенье 07:00 MSK: rollup quarter/year
+  "30 3 * * *"  # ежедневно 06:30 MSK: freshness + diff-stock + rollup day (окно 3 дн.)
 ]
 
 [observability]

@@ -16,6 +16,13 @@ import {
   ParseProductError,
   PoliteFetcher,
 } from "@analytics/parsers";
+import {
+  filterByState,
+  pruneState,
+  readState,
+  updateStateForChunk,
+  writeState,
+} from "./ingest-state";
 
 const DEFAULT_SHOP = "tastycoffee";
 const DEFAULT_ENDPOINT = process.env.INGEST_ENDPOINT ?? "http://localhost:8788/api/ingest";
@@ -35,6 +42,10 @@ interface Args {
   maxDelay: number;
   debug: boolean;
   help: boolean;
+  /** Сжатый state дельта-кэша (gzip JSON). */
+  stateFile?: string;
+  /** Игнорировать state и отправить все записи. */
+  forceFull: boolean;
 }
 
 function usage(): void {
@@ -58,6 +69,8 @@ function usage(): void {
   --url <url>          Для режима парсера: конкретная карточка (можно несколько)
   --min-delay <ms>     Пауза между запросами (по умолчанию 500)
   --max-delay <ms>     Пауза между запросами (по умолчанию 1500)
+  --state-file <path>  Дельта-кэш SKU (gzip JSON), обновляется после 200 OK
+  --force-full         Игнорировать дельта-кэш и отправить все SKU
   --debug              Подробные логи
   --help               Справка
 
@@ -90,6 +103,7 @@ function parseArgs(argv: string[]): Args {
     maxDelay: 1500,
     debug: false,
     help: false,
+    forceFull: false,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -158,6 +172,12 @@ function parseArgs(argv: string[]): Args {
         break;
       case "--max-delay":
         args.maxDelay = Number(nextValue());
+        break;
+      case "--state-file":
+        args.stateFile = nextValue();
+        break;
+      case "--force-full":
+        args.forceFull = true;
         break;
       case "--debug":
         args.debug = true;
@@ -447,16 +467,48 @@ async function main(): Promise<void> {
     throw new Error("Нет записей для отправки");
   }
 
+  const dateKeyRaw = meta.collectedAt.slice(0, 10);
+  const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(dateKeyRaw)
+    ? dateKeyRaw
+    : new Date().toISOString().slice(0, 10);
+
+  // Клиентский дельта-кэш: неизменные SKU с молодым heartbeat не шлём.
+  const state = args.stateFile ? readState(args.stateFile) : null;
+  const filtered = state
+    ? filterByState(records, state, dateKey, args.forceFull)
+    : { toSend: [...records], skipped: [] as ProductRecord[] };
+  let outgoing = filtered.toSend;
+
+  // Полный прогон обязан отправить хотя бы один чанк: is_final на сервере
+  // запускает делистинг. Если весь каталог «свежий» по state — шлём
+  // минимальный heartbeat первой записью.
+  if (meta.full && outgoing.length === 0 && records.length > 0) {
+    outgoing = [records[0]!];
+  }
+
   const runId = randomUUID();
-  const chunks = chunk(records, args.chunkSize);
+  const chunks = chunk(outgoing, args.chunkSize);
 
   console.log(
     `Источник: ${args.file ? `файл ${args.file}` : "парсер"} | записей ${records.length} | ` +
-      `чанков ${chunks.length} по ≤${args.chunkSize} | full=${meta.full}`,
+      `к отправке ${outgoing.length} | чанков ${chunks.length} по ≤${args.chunkSize} | full=${meta.full}`,
   );
+  if (args.stateFile) {
+    console.log(
+      `Дельта-кэш: ${args.stateFile} | пропущено ${filtered.skipped.length} из ${records.length}` +
+        (args.forceFull ? " (--force-full)" : ""),
+    );
+  }
   console.log(`Endpoint: ${args.endpoint} | run_id: ${runId}`);
 
-  const totals = { created: 0, updated: 0, snapshots: 0, deactivated: 0, warnings: 0 };
+  const totals = {
+    created: 0,
+    updated: 0,
+    snapshots: 0,
+    deactivated: 0,
+    skippedOutOfStock: 0,
+    warnings: 0,
+  };
   const serverRunIds: number[] = [];
 
   for (const [index, chunkRecords] of chunks.entries()) {
@@ -492,12 +544,21 @@ async function main(): Promise<void> {
     totals.updated += result.updated;
     totals.snapshots += result.snapshots_upserted;
     totals.deactivated += result.deactivated ?? 0;
+    totals.skippedOutOfStock += result.skipped_out_of_stock ?? 0;
     totals.warnings += result.warnings?.length ?? 0;
     serverRunIds.push(result.run_id);
 
+    // State обновляем СТРОГО после успешного 200 OK: при падении чанка
+    // записи останутся «грязными» и уйдут в следующем прогоне.
+    if (state && args.stateFile) {
+      updateStateForChunk(state, chunkRecords, dateKey);
+      writeState(args.stateFile, state);
+    }
+
     console.log(
       `✓ run #${result.run_id}: создано ${result.created}, обновлено ${result.updated}, ` +
-        `снимков ${result.snapshots_upserted}, делистинг ${result.deactivated ?? 0}` +
+        `снимков ${result.snapshots_upserted}, делистинг ${result.deactivated ?? 0}, ` +
+        `отброшено out_of_stock ${result.skipped_out_of_stock ?? 0}` +
         (result.warnings?.length ? `, предупреждений ${result.warnings.length}` : ""),
     );
     for (const warning of result.warnings ?? []) console.log(`  ! ${warning}`);
@@ -508,9 +569,17 @@ async function main(): Promise<void> {
     return;
   }
 
+  // Чистим state от SKU, пропавших из каталога, только после успешного
+  // полного прогона (partial/failed прогон не должен терять маркеры).
+  if (state && args.stateFile && meta.full) {
+    pruneState(state, records.map((record) => record.sku));
+    writeState(args.stateFile, state);
+  }
+
   console.log(
     `\nИтого: создано ${totals.created}, обновлено ${totals.updated}, ` +
       `снимков ${totals.snapshots}, делистинг ${totals.deactivated}, ` +
+      `отброшено out_of_stock ${totals.skippedOutOfStock}, ` +
       `предупреждений ${totals.warnings}`,
   );
   console.log(`Серверные run_id: ${serverRunIds.join(", ")}`);

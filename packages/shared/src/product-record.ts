@@ -116,5 +116,11 @@ export interface IngestResponse {
   snapshots_upserted: number;
   /** Сколько текущих SKU помечено неактивными (только full + is_final) */
   deactivated: number;
+  /**
+   * Новинки, отброшенные на входе: SKU отсутствует в products и пришёл
+   * с in_stock = false. Такие «мёртвые» карточки не создают products,
+   * product_tags и daily_snapshots.
+   */
+  skipped_out_of_stock: number;
   warnings: string[];
 }

@@ -1,6 +1,25 @@
+import { REFERENCE_CACHE_TTL_SECONDS, TtlCache } from "@analytics/shared";
 import { getDb, type D1Database } from "@/lib/d1";
 import { caffeineBucket, normalizeProcessing, normalizeRoast } from "@/lib/product-attrs";
 import type { CategoryOption, ProductSlices, ShopRow, SliceOption } from "./types";
+
+/**
+ * Справочники фильтров кэшируются в памяти изолята Worker на 1 час:
+ * переключение дат в календаре и пресетов интервала не должно повторно
+ * читать categories/product_tags/products. TTL-кэш общий на изолят.
+ */
+const referenceCache = new TtlCache<unknown>({
+  ttlSeconds: REFERENCE_CACHE_TTL_SECONDS,
+});
+
+function cacheReference<T>(key: string, loader: () => Promise<T>): Promise<T> {
+  return referenceCache.get(key, loader) as Promise<T>;
+}
+
+/** Для тестов/диагностики: сбросить справочный кэш. */
+export function clearReferenceCache(): void {
+  referenceCache.clear();
+}
 
 function capitalize(value: string): string {
   return value.length > 0 ? value[0]!.toLocaleUpperCase("ru") + value.slice(1) : value;
@@ -45,24 +64,26 @@ export async function getShop(slug: string, db: D1Database = getDb()): Promise<S
 }
 
 export async function listCategories(shopId: number, db: D1Database = getDb()): Promise<CategoryOption[]> {
-  const result = await db
-    .prepare(
-      `SELECT c.id, c.slug AS value, c.name AS label, COUNT(p.id) AS count
-         FROM categories c
-         LEFT JOIN products p
-           ON p.category_id = c.id AND p.is_current = 1 AND p.is_active = 1
-        WHERE c.shop_id = ?
-        GROUP BY c.id, c.slug, c.name, c.sort_order
-        ORDER BY c.sort_order, c.name`,
-    )
-    .bind(shopId)
-    .all<{ id: number; value: string; label: string; count: number }>();
-  return (result.results ?? []).map((row) => ({
-    id: Number(row.id),
-    value: row.value,
-    label: row.label,
-    count: Number(row.count ?? 0),
-  }));
+  return cacheReference(`categories:${shopId}`, async () => {
+    const result = await db
+      .prepare(
+        `SELECT c.id, c.slug AS value, c.name AS label, COUNT(p.id) AS count
+           FROM categories c
+           LEFT JOIN products p
+             ON p.category_id = c.id AND p.is_current = 1 AND p.is_active = 1
+          WHERE c.shop_id = ?
+          GROUP BY c.id, c.slug, c.name, c.sort_order
+          ORDER BY c.sort_order, c.name`,
+      )
+      .bind(shopId)
+      .all<{ id: number; value: string; label: string; count: number }>();
+    return (result.results ?? []).map((row) => ({
+      id: Number(row.id),
+      value: row.value,
+      label: row.label,
+      count: Number(row.count ?? 0),
+    }));
+  });
 }
 
 interface SliceRow {
@@ -86,9 +107,10 @@ export async function loadProductSlices(
   shopId: number,
   db: D1Database = getDb(),
 ): Promise<ProductSlices> {
-  const result = await db
-    .prepare(
-      `SELECT
+  return cacheReference(`slices:${shopId}`, async () => {
+    const result = await db
+      .prepare(
+        `SELECT
          json_extract(p.attributes, '$."Регион (норм.)"') AS region_norm,
          json_extract(p.attributes, '$."Регион"') AS region_raw,
          json_extract(p.attributes, '$."Страна"') AS country,
@@ -133,31 +155,34 @@ export async function loadProductSlices(
     bump(caffeine, caffeineValue, caffeineValue ?? undefined);
   }
 
-  return {
-    regions: toOptions(regions),
-    roasts: toOptions(roasts),
-    processings: toOptions(processings),
-    caffeine: toOptions(caffeine),
-  };
+    return {
+      regions: toOptions(regions),
+      roasts: toOptions(roasts),
+      processings: toOptions(processings),
+      caffeine: toOptions(caffeine),
+    };
+  });
 }
 
 export async function listTags(shopId: number, db: D1Database = getDb()): Promise<SliceOption[]> {
-  const result = await db
-    .prepare(
-      `SELECT t.tag AS value, t.tag_label AS label, COUNT(*) AS count
-         FROM product_tags t
-         JOIN products p ON p.id = t.product_id
-        WHERE p.shop_id = ? AND p.is_current = 1 AND p.is_active = 1
-        GROUP BY t.tag, t.tag_label
-        ORDER BY count DESC, t.tag`,
-    )
-    .bind(shopId)
-    .all<{ value: string; label: string; count: number }>();
-  return (result.results ?? []).map((row) => ({
-    value: row.value,
-    label: row.label || row.value,
-    count: Number(row.count ?? 0),
-  }));
+  return cacheReference(`tags:${shopId}`, async () => {
+    const result = await db
+      .prepare(
+        `SELECT t.tag AS value, t.tag_label AS label, COUNT(*) AS count
+           FROM product_tags t
+           JOIN products p ON p.id = t.product_id
+          WHERE p.shop_id = ? AND p.is_current = 1 AND p.is_active = 1
+          GROUP BY t.tag, t.tag_label
+          ORDER BY count DESC, t.tag`,
+      )
+      .bind(shopId)
+      .all<{ value: string; label: string; count: number }>();
+    return (result.results ?? []).map((row) => ({
+      value: row.value,
+      label: row.label || row.value,
+      count: Number(row.count ?? 0),
+    }));
+  });
 }
 
 /**
@@ -168,13 +193,15 @@ export async function listTags(shopId: number, db: D1Database = getDb()): Promis
  * переключении магазина.
  */
 export async function listCoffeeShopIds(db: D1Database = getDb()): Promise<number[]> {
-  const result = await db
-    .prepare(
-      `SELECT DISTINCT p.shop_id AS shop_id
-         FROM products p
-         JOIN categories c ON c.id = p.category_id
-        WHERE p.is_current = 1 AND p.is_active = 1 AND c.slug = 'coffee'`,
-    )
-    .all<{ shop_id: number }>();
-  return (result.results ?? []).map((row) => Number(row.shop_id));
+  return cacheReference("coffee-shop-ids", async () => {
+    const result = await db
+      .prepare(
+        `SELECT DISTINCT p.shop_id AS shop_id
+           FROM products p
+           JOIN categories c ON c.id = p.category_id
+          WHERE p.is_current = 1 AND p.is_active = 1 AND c.slug = 'coffee'`,
+      )
+      .all<{ shop_id: number }>();
+    return (result.results ?? []).map((row) => Number(row.shop_id));
+  });
 }

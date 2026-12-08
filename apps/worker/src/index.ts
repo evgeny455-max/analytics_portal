@@ -4,26 +4,28 @@ import {
   getJobState,
   maxOkIngestFinishedAt,
   rollupDay,
-  rollupPeriod,
   setJobState,
   type SqlExecutor,
 } from "@analytics/db";
-import { periodKey, toDateKey } from "@analytics/shared";
+import { toDateKey } from "@analytics/shared";
 import { D1Executor, type D1Database } from "./d1";
-
-const DAILY_CRON = "30 3 * * *"; // 03:30 UTC = 06:30 MSK
-const WEEKLY_CRON = "0 4 * * SUN"; // воскресенье, 04:00 UTC = 07:00 MSK
 
 /**
  * Окно пересчета daily-задачи. Ингест GitHub Actions стартует в 00:10 UTC
- * (после сброса дневных квот D1) и при 3+ магазинах идёт 1–3 часа: хвост
- * прогона может наложиться на запуск daily-задачи. Раньше «вчера»
+ * (после сброса дневных квот D1) и при 20+ магазинах идёт несколько часов:
+ * хвост прогона может наложиться на запуск daily-задачи. Раньше «вчера»
  * считалось один раз и навсегда — день с опоздавшими чанками оставался
- * битым (включая месяц, который собирается из day-строк). Окно
- * гарантирует пересчёт: rollupDay и diffStock идемпотентны
+ * битым. Окно гарантирует пересчёт: rollupDay и diffStock идемпотентны
  * (DELETE + INSERT за дату).
  */
 const RECOMPUTE_WINDOW_DAYS = 3;
+
+/**
+ * Ротация логов ingest_runs. Таблица обслуживает freshness/watchdog и
+ * watermark пересчёта, но старые строки (и их payload_date-индекс) только
+ * раздувают базу — храним 30 дней.
+ */
+const INGEST_RUN_RETENTION_DAYS = 30;
 
 /** Ключ watermark в job_state: `day:<date>` → последний обработанный finished_at. */
 const dayStateKey = (date: string): string => `day:${date}`;
@@ -50,11 +52,8 @@ export default {
     const executor = new D1Executor(env.DB);
     const now = new Date(event.scheduledTime || Date.now());
 
-    if (event.cron === WEEKLY_CRON) {
-      await runWeekly(executor, now);
-    } else {
-      await runDaily(executor, now);
-    }
+    // Сверхлёгкая архитектура: единственный cron считает только день.
+    await runDaily(executor, now);
   },
 };
 
@@ -91,13 +90,11 @@ async function runDaily(executor: SqlExecutor, now: Date): Promise<void> {
     await setJobState(executor, dayStateKey(date), watermark);
   }
 
-  const monthKey = periodKey("month", today);
-  const monthRows = await rollupPeriod(executor, "month", monthKey);
-
-  let previousMonthRows = 0;
-  if (now.getUTCDate() === 1) {
-    previousMonthRows = await rollupPeriod(executor, "month", previousMonthKey(monthKey));
-  }
+  // Одно-строчная ротация старых логов: 30 дней достаточно freshness,
+  // watchdog и watermark-guard; дальше ingest_runs только раздувает БД.
+  const rotated = await executor.run(
+    `DELETE FROM ingest_runs WHERE started_at < datetime('now', '-${INGEST_RUN_RETENTION_DAYS} day')`,
+  );
 
   console.log(
     JSON.stringify({
@@ -108,47 +105,7 @@ async function runDaily(executor: SqlExecutor, now: Date): Promise<void> {
       movements,
       dayRows,
       skippedDays,
-      monthRows,
-      previousMonthRows,
+      rotatedRuns: rotated.changes ?? 0,
     }),
   );
-}
-
-async function runWeekly(executor: SqlExecutor, now: Date): Promise<void> {
-  const today = toDateKey(now);
-  const currentQuarter = periodKey("quarter", today);
-  const currentYear = periodKey("year", today);
-
-  const result = {
-    // SQL-агрегация уровня B (аудит CPU Free: 10 мс): месяцы/кварталы/годы
-    // считаются одним INSERT..SELECT внутри D1, JS не читает day-строки.
-    previousQuarter: await rollupPeriod(
-      executor,
-      "quarter",
-      previousQuarterKey(currentQuarter),
-    ),
-    currentQuarter: await rollupPeriod(executor, "quarter", currentQuarter),
-    previousYear: await rollupPeriod(executor, "year", String(Number(currentYear) - 1)),
-    currentYear: await rollupPeriod(executor, "year", currentYear),
-  };
-
-  console.log(JSON.stringify({ task: "weekly", today, ...result }));
-}
-
-function previousMonthKey(key: string): string {
-  const [year, month] = key.split("-").map(Number);
-  const previous = new Date(Date.UTC(year, month - 2, 1));
-  return `${previous.getUTCFullYear()}-${String(previous.getUTCMonth() + 1).padStart(2, "0")}`;
-}
-
-function previousQuarterKey(key: string): string {
-  const match = /^(\d{4})-Q([1-4])$/.exec(key);
-  if (!match) throw new Error(`Некорректный ключ квартала: ${key}`);
-  let year = Number(match[1]);
-  let quarter = Number(match[2]) - 1;
-  if (quarter === 0) {
-    quarter = 4;
-    year -= 1;
-  }
-  return `${year}-Q${quarter}`;
 }

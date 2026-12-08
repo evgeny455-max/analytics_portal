@@ -1,4 +1,4 @@
-import type { PeriodType } from "@analytics/shared";
+import type { RangePreset } from "@analytics/shared";
 
 export const DIMENSIONS = ["shop", "category", "region", "caffeine", "roast", "processing"] as const;
 export type Dimension = (typeof DIMENSIONS)[number];
@@ -10,13 +10,6 @@ export const DIMENSION_LABELS: Record<Dimension, string> = {
   caffeine: "Кофеин",
   roast: "Обжарка",
   processing: "Способ обработки",
-};
-
-export const PERIOD_LABELS: Record<PeriodType, string> = {
-  day: "День",
-  month: "Месяц",
-  quarter: "Квартал",
-  year: "Год",
 };
 
 export const STOCK_SCOPE_FILTERS = ["all", "in_stock", "out_of_stock"] as const;
@@ -61,7 +54,7 @@ export interface MetricRow {
   scope_type: string;
   scope_ref: string;
   stock_filter: StockScopeFilter;
-  period_type: PeriodType;
+  period_type: "day";
   period_key: string;
   product_count: number;
   avg_price: number | null;
@@ -87,8 +80,10 @@ export interface MetricRow {
 export interface KpiSummary {
   scopeType: string;
   scopeRef: string;
-  periodKey: string;
-  previousPeriodKey: string | null;
+  /** Границы выбранного интервала (включительно). */
+  from: string;
+  to: string;
+  rangeDays: number;
   productCount: number;
   inStockPct: number | null;
   avgPrice: number | null;
@@ -157,9 +152,11 @@ export interface DashboardData {
   value: string;
   stockFilter: StockScopeFilter;
   stockLabel: string;
-  periodType: PeriodType;
-  periodKey: string;
-  periodKeys: string[];
+  /** Гибкий интервал вместо жёсткого День/Месяц/Квартал/Год. */
+  from: string;
+  to: string;
+  preset: RangePreset;
+  rangeDays: number;
   scopeLabel: string;
   kpi: KpiSummary;
   series: SeriesPoint[];

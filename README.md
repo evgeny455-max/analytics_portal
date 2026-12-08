@@ -23,17 +23,18 @@ apps/
     wrangler.toml       Worker + D1 binding + migrations_dir
     open-next.config.ts конфиг OpenNext
   worker/               Cron Worker (та же D1)
-    src/index.ts        scheduled: daily / weekly
+    src/index.ts        scheduled: daily (только дневной rollup)
 packages/
-  shared/               zod-контракты, теги, периоды
-  db/                   migrations + rollup-логика (executor, day/period, freshness)
+  shared/               zod-контракты, теги, TTL-кэш, агрегация диапазона дат
+  db/                   migrations + rollup-логика (executor, day rollup, freshness)
   parsers/              tastycoffee (NUXT_DATA + JSON-LD), torrefacto (microdata),
                         moychay (Inertia.js + числовые остатки)
 data/legal/             открытое досье юрлица (обновляется скриптом)
 scripts/
   parse-tastycoffee.ts
   ingest.ts             отправка в /api/ingest (файл или парсер, чанки)
-  rollup.ts             ручной rollup/backfill локальной D1
+  ingest-state.ts       дельта-кэш SKU для GitHub Actions (.json.gz)
+  rollup.ts             ручной дневной rollup/backfill локальной D1
   update-legal-info.ts  обновление shops.legal_info
   opennext.mjs          запуск OpenNext с Windows-обходом symlink EPERM
 docs/
@@ -115,27 +116,32 @@ Bearer-токеном, health не содержит чувствительных
 - D1 не поддерживает больше 5 terms в compound SELECT, поэтому day-срез
   считается двумя запросами (5 + 2 terms).
 
-**Уровень B** (`month`, `quarter`, `year`): только из дневных сводок
-(не из сырых снимков) — экономия чтений D1. Взвешенные средние,
-`price_start/end`, `reviews_delta`, `rating_delta`.
+**Уровень B удалён.** `month` / `quarter` / `year` больше не материализуются:
+дашборд читает дневные строки за выбранный интервал (≤365 + базовая строка)
+и агрегирует их на лету (`packages/shared/src/range.ts`). Суммы — для
+`sales_*` и `reviews_delta`; взвешенные средние по `product_count` — для
+цен, скидок, наличия и рейтинга; `price_change_pct` / `rating_delta` —
+разница последнего и первого дня.
 
-Cron-воркер (`apps/worker`):
+Cron-воркер (`apps/worker`) — единственное расписание:
 
 | Расписание (UTC) | MSK | Задачи |
 |---|---|---|
-| `0 1 * * *` | 04:00 | freshness, diff-stock, rollup day (вчера/сегодня) + текущий month |
-| `0 2 * * SUN` | вс 05:00 | rollup текущего и предыдущего quarter/year |
+| `30 3 * * *` | 06:30 | freshness, diff-stock, rollup day (окно 3 дня), ротация `ingest_runs` за 30 дней |
 
 ## BI-дашборд
 
 - **Control bar:** магазин, разрез (магазин / категория / регион / кофеин /
   обжарка / способ обработки), значение, пул наличия
-  (**Все / В наличии / Out of stock**), период (день / месяц / квартал / год)
-  и конкретная дата/период.
-- **KPI (2 × 4):** SKU, наличие, средняя цена и **цена за 1 кг**, доля и
-  глубина скидок, рейтинг, прирост отзывов, GMV (для Мойчая — точные продажи
-  по остаткам `sales_gmv_estimate`, иначе модель
-  `reviews_delta × 50…85 ед. × средняя цена`), период.
+  (**Все / В наличии / Out of stock**), пресеты интервала
+  (1 / 7 / 30 / 90 / 365 дней) и календарные даты `from`–`to`.
+- **KPI (2 × 4):** SKU на последний день, наличие, средняя цена и **цена за
+  1 кг**, доля и глубина скидок, рейтинг, прирост отзывов, GMV (для Мойчая —
+  точные продажи по остаткам `sales_gmv_estimate`, иначе модель
+  `reviews_delta × 50…85 ед. × средняя цена`), интервал.
+- **Справочники фильтров** (категории, теги, кофейные магазины, значения
+  разрезов) кэшируются в памяти изолята Worker на **1 час**, поэтому
+  переключение дат не читает D1 повторно.
 - **Графики Recharts:** цена + цена за 1 кг + скидки; наличие + активные SKU;
   отзывы + рейтинг; GMV-коридор «От — До» или реальные продажи по остаткам;
   мультилинейный график динамики по всем значениям разреза (топ-8 регионов)
@@ -164,7 +170,9 @@ Cron-воркер (`apps/worker`):
 | `pnpm ingest --file <json>` | Отправить JSON в `/api/ingest` |
 | `pnpm ingest --shop <slug> --limit N` | Парсить магазин (tastycoffee / torrefacto / moychay) |
 | `pnpm ingest --shop <slug> --all` | Полный прогон магазина |
-| `pnpm rollup --from ... --to ...` | Rollup/backfill локальной D1 |
+| `pnpm ingest ... --state-file .cache/state-<shop>.json.gz` | Дельта-кэш SKU (неизменное не отправляется) |
+| `pnpm ingest ... --force-full` | Игнорировать дельта-кэш |
+| `pnpm rollup --from ... --to ...` | Дневной rollup/backfill локальной D1 |
 | `pnpm legal:update[:remote]` | Обновить досье юрлица из `data/legal` |
 | `pnpm worker:dev` | Cron-воркер на общей локальной D1 |
 | `pnpm worker:deploy` | Деплой cron-воркера |

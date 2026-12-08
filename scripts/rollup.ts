@@ -3,25 +3,19 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   enumerateDates,
-  periodsCovered,
   rollupRange,
   type SqlExecutor,
   type SqlParam,
   type SqlStatement,
 } from "@analytics/db";
 
-type TypeFilter = "all" | "day" | "month" | "quarter" | "year";
-
 interface Args {
   from: string;
   to: string;
   db?: string;
-  type: TypeFilter;
   dryRun: boolean;
   help: boolean;
 }
-
-const TYPES: TypeFilter[] = ["all", "day", "month", "quarter", "year"];
 
 function usage(): void {
   console.log(`Rollup / backfill локальной D1.
@@ -33,13 +27,14 @@ function usage(): void {
   --from <date>     Начало диапазона (включительно)
   --to <date>       Конец диапазона (включительно)
   --db <path>       Файл SQLite (по умолчанию — локальная D1 apps/web)
-  --type <type>     all | day | month | quarter | year (по умолчанию all)
   --dry-run         Показать план без изменений
   --help            Справка
 
+Считаются только дневные сводки (period_type = 'day'); месяц/квартал/год
+дашборд агрегирует на лету из дневных строк.
+
 Примеры:
   pnpm rollup --from 2026-12-04 --to 2026-12-07
-  pnpm rollup --from 2026-12-01 --to 2026-12-31 --type month
 
 Перед запуском остановите wrangler pages dev / wrangler dev,
 чтобы не блокировать файл SQLite.
@@ -47,7 +42,7 @@ function usage(): void {
 }
 
 function parseArgs(argv: string[]): Args {
-  const args: Args = { from: "", to: "", type: "all", dryRun: false, help: false };
+  const args: Args = { from: "", to: "", dryRun: false, help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const raw = argv[i] ?? "";
     const eq = raw.indexOf("=");
@@ -67,12 +62,6 @@ function parseArgs(argv: string[]): Args {
       case "--db":
         args.db = next();
         break;
-      case "--type": {
-        const value = next() as TypeFilter;
-        if (!TYPES.includes(value)) throw new Error(`Некорректный --type: ${value}`);
-        args.type = value;
-        break;
-      }
       case "--dry-run":
         args.dryRun = true;
         break;
@@ -194,13 +183,8 @@ async function main(): Promise<void> {
   }
 
   const dates = enumerateDates(args.from, args.to);
-  const covered = periodsCovered(args.from, args.to);
 
-  console.log(`Диапазон: ${args.from}..${args.to} — ${dates.length} дн.`);
-  console.log(`Месяцы: ${covered.months.join(", ") || "—"}`);
-  console.log(`Кварталы: ${covered.quarters.join(", ") || "—"}`);
-  console.log(`Годы: ${covered.years.join(", ") || "—"}`);
-  console.log(`Режим: ${args.type}`);
+  console.log(`Диапазон: ${args.from}..${args.to} — ${dates.length} дн. (period_type = 'day')`);
 
   if (args.dryRun) {
     console.log("dry-run: изменения не вносились");
@@ -213,16 +197,8 @@ async function main(): Promise<void> {
   const db = new DatabaseSync(dbPath);
   const executor = new NodeSqliteExecutor(db);
   try {
-    const result = await rollupRange(executor, args.from, args.to, {
-      includeDays: args.type === "all" || args.type === "day",
-      includeMonths: args.type === "all" || args.type === "month",
-      includeQuarters: args.type === "all" || args.type === "quarter",
-      includeYears: args.type === "all" || args.type === "year",
-    });
-    console.log(
-      `Готово: дней ${result.dates}, day-строк ${result.dayRows}, ` +
-        `month ${result.monthRows}, quarter ${result.quarterRows}, year ${result.yearRows}`,
-    );
+    const result = await rollupRange(executor, args.from, args.to);
+    console.log(`Готово: дней ${result.dates}, day-строк ${result.dayRows}`);
   } finally {
     db.close();
   }

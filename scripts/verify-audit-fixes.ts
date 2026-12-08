@@ -7,16 +7,33 @@ import {
   getJobState,
   maxOkIngestFinishedAt,
   rollupDay,
-  rollupPeriod,
   setJobState,
   type SqlExecutor,
   type SqlParam,
   type SqlStatement,
 } from "@analytics/db";
+import {
+  TtlCache,
+  summarizeDailyRange,
+  type DailyMetricLike,
+  type IngestPayload,
+  type ProductRecord,
+} from "@analytics/shared";
+import { ingestBatch } from "../apps/web/lib/ingest";
+import type { D1Database, D1Result, D1Statement } from "../apps/web/lib/d1";
+import {
+  emptyState,
+  filterByState,
+  pruneState,
+  readState,
+  recordHash,
+  updateStateForChunk,
+  writeState,
+} from "./ingest-state";
 
 /**
- * Интеграционная проверка аудита (запускается на временной SQLite с теми же
- * миграциями, что и D1): pnpm verify:audit
+ * Интеграционная проверка сверхлёгкой архитектуры (запускается на временной
+ * SQLite с теми же миграциями, что и D1): pnpm verify:audit
  *
  * Покрывает:
  *  1. diffStock: представитель карточки — MIN(id) среди SKU С ОСТАТКОМ
@@ -25,16 +42,20 @@ import {
  *  2. rollupDay: однопроходные пулы + carry-forward («тихие» дни без
  *     снимков не выкалывают товар из метрик), порог брендов >= 3 SKU,
  *     отзывы по уникальным карточкам, средневзвешенная цена за кг.
- *  3. rollupPeriod: SQL-агрегация месяца (взвешенные средние,
- *     price_start/end, reviews_total по первому/последнему дню, суммы).
- *  4. Делистинг по отсутствию свежих снимков (NOT EXISTS, 14 дней).
+ *  3. Суммирование дневных метрик за 7/30-дневный интервал (KPI дашборда).
+ *  4. SQL дельта-снимков: JOIN к последнему снимку (MAX(date)).
  *  5. Watermark guard: ingest_runs.payload_date + job_state.
- *  6. SQL дельта-снимков: JOIN к последнему снимку (MAX(date)).
+ *  6. Отсечение новинок in_stock=false и фиксация перехода существующего
+ *     SKU в out_of_stock.
+ *  7. Делистинг по отсутствию свежих снимков (NOT EXISTS, 14 дней).
+ *  8. TTL-кэш справочников (1 час).
+ *  9. Клиентский state-файл .json.gz для GitHub Actions.
  */
 
 const D1 = "2026-12-01";
 const D2 = "2026-12-02";
 const D3 = "2026-12-03";
+const D4 = "2026-12-04";
 const D8 = "2026-12-08";
 const D15 = "2026-12-15";
 
@@ -80,6 +101,71 @@ class NodeSqliteExecutor implements SqlExecutor {
   }
 }
 
+/** Минимальный D1-совместимый адаптер поверх node:sqlite для ingestBatch. */
+type SqliteParam = string | number | null | bigint | Uint8Array;
+
+class NodeD1Statement implements D1Statement {
+  private params: SqliteParam[] = [];
+
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly sql: string,
+  ) {}
+
+  bind(...values: unknown[]): D1Statement {
+    this.params = values as SqliteParam[];
+    return this;
+  }
+
+  async first<T = Record<string, unknown>>(column?: string): Promise<T | null> {
+    const row = this.db.prepare(this.sql).get(...this.params) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    return (column ? row[column] : row) as T;
+  }
+
+  async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+    const result = this.db.prepare(this.sql).run(...this.params);
+    return {
+      success: true,
+      results: [],
+      meta: {
+        changes: Number(result.changes ?? 0),
+        last_row_id: Number(result.lastInsertRowid ?? 0),
+      },
+    };
+  }
+
+  async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+    const rows = this.db.prepare(this.sql).all(...this.params) as T[];
+    return { success: true, results: rows, meta: {} };
+  }
+}
+
+class NodeD1Database implements D1Database {
+  constructor(private readonly db: DatabaseSync) {}
+
+  prepare(sql: string): D1Statement {
+    return new NodeD1Statement(this.db, sql);
+  }
+
+  async batch<T = Record<string, unknown>>(
+    statements: D1Statement[],
+  ): Promise<Array<D1Result<T>>> {
+    this.db.exec("BEGIN");
+    try {
+      const results: Array<D1Result<T>> = [];
+      for (const statement of statements) results.push(await statement.run<T>());
+      this.db.exec("COMMIT");
+      return results;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+}
+
 function applyMigrations(db: DatabaseSync): void {
   const dir = path.resolve("packages/db/migrations");
   const files = fs
@@ -90,6 +176,33 @@ function applyMigrations(db: DatabaseSync): void {
     db.exec(fs.readFileSync(path.join(dir, file), "utf8"));
   }
   console.log(`Миграции применены: ${files.length}`);
+}
+
+function productRecord(overrides: Partial<ProductRecord> & Pick<ProductRecord, "sku" | "external_id" | "name">): ProductRecord {
+  return {
+    sku: overrides.sku,
+    external_id: overrides.external_id,
+    name: overrides.name,
+    brand: overrides.brand ?? "МИФ",
+    category: overrides.category ?? "books",
+    url: overrides.url ?? "https://example.test/x",
+    weight_g: overrides.weight_g ?? null,
+    price: overrides.price ?? 300,
+    old_price: overrides.old_price ?? null,
+    in_stock: overrides.in_stock ?? false,
+    stock: overrides.stock ?? null,
+    rating: overrides.rating ?? null,
+    reviews_count: overrides.reviews_count ?? null,
+    tags: overrides.tags ?? [],
+    merchant_sku: overrides.merchant_sku ?? null,
+    rating_q: overrides.rating_q ?? null,
+    sourness: overrides.sourness ?? null,
+    saturation: overrides.saturation ?? null,
+    description_short: overrides.description_short ?? null,
+    image_url: overrides.image_url ?? null,
+    attributes: overrides.attributes ?? null,
+    stock_level: overrides.stock_level ?? null,
+  };
 }
 
 function seed(db: DatabaseSync): void {
@@ -182,6 +295,12 @@ function metricRow(
   );
 }
 
+function asDailyRow(db: DatabaseSync, date: string): DailyMetricLike {
+  const row = metricRow(db, "shop", "91", "all", "day", date);
+  if (!row) throw new Error(`Нет day-метрик за ${date}`);
+  return row as unknown as DailyMetricLike;
+}
+
 async function main(): Promise<void> {
   const dbPath = path.join(os.tmpdir(), `analytics-audit-verify-${Date.now()}.sqlite`);
   const db = new DatabaseSync(dbPath);
@@ -257,27 +376,162 @@ async function main(): Promise<void> {
       2,
     );
 
-    console.log("\n3) rollupPeriod: SQL-агрегация месяца из дневных строк");
-    const monthRows = await rollupPeriod(executor, "month", "2026-12");
-    check("месяц: скоуп-строк (5 скоупов × 3 пула)", monthRows, 15);
-    const month = metricRow(db, "shop", "91", "all", "month", "2026-12");
-    check("месяц: product_count = MAX по дням", month?.["product_count"] ?? null, 4);
-    check("месяц: price_start = avg D1", month?.["price_start"] ?? null, 200);
-    check("месяц: price_end = avg D8", month?.["price_end"] ?? null, 352.5);
+    console.log("\n3) Дневные метрики за 7/30-дневный интервал (KPI дашборда)");
+    const d1 = asDailyRow(db, D1);
+    const d3 = asDailyRow(db, D3);
+    const d8 = asDailyRow(db, D8);
+    const week = summarizeDailyRange([d1, d3]);
+    check("7 дней: product_count последнего дня", week.productCount, 4);
+    check("7 дней: price_start первого дня", week.priceStart, 200);
+    check("7 дней: price_end последнего дня", week.priceEnd, 276.25);
+    check("7 дней: price_change_pct (276.25-200)/200", week.priceChangePct, 38.13);
+    check("7 дней: reviews_delta сумма (120-60)", week.reviewsDelta, 60);
+    check("7 дней: sales_estimate сумма", week.salesEstimate, 2);
+    check("7 дней: sales_gmv_estimate сумма", week.salesGmvEstimate, 1010);
     check(
-      "месяц: avg_price взвешенный, без округления — паритет со старым JS",
-      month?.["avg_price"] ?? null,
+      "7 дней: avg_price взвешен по product_count",
+      week.avgPrice,
+      (200 * 3 + 276.25 * 4) / 7,
+    );
+
+    const month = summarizeDailyRange([d1, d3, d8]);
+    check("30 дней: product_count последнего дня", month.productCount, 2);
+    check("30 дней: price_end последнего дня", month.priceEnd, 352.5);
+    check("30 дней: price_change_pct (352.5-200)/200", month.priceChangePct, 76.25);
+    check("30 дней: reviews_delta сумма (60+0)", month.reviewsDelta, 60);
+    check("30 дней: sales_estimate сумма", month.salesEstimate, 2);
+    check(
+      "30 дней: avg_price взвешен по product_count",
+      month.avgPrice,
       (200 * 3 + 276.25 * 4 + 352.5 * 2) / 9,
     );
-    check("месяц: price_change_pct (352.5-200)/200", month?.["price_change_pct"] ?? null, 76.25);
-    check("месяц: min_price", month?.["min_price"] ?? null, 100);
-    check("месяц: max_price", month?.["max_price"] ?? null, 505);
-    check("месяц: sales_estimate суммарный", month?.["sales_estimate"] ?? null, 2);
-    check("месяц: sales_gmv суммарный", month?.["sales_gmv_estimate"] ?? null, 1010);
-    check("месяц: reviews_total последнего дня", month?.["reviews_total"] ?? null, 120);
-    check("месяц: reviews_delta (последний − первый день)", month?.["reviews_delta"] ?? null, 60);
 
-    console.log("\n4) Делистинг по отсутствию свежих снимков (14 дней)");
+    // Ровно 30 строк: суммы и «последний день» не зависят от количества строк.
+    const syntheticRows: DailyMetricLike[] = Array.from({ length: 30 }, (_, index) => ({
+      period_key: `2026-01-${String(index + 1).padStart(2, "0")}`,
+      product_count: 10,
+      avg_price: 100 + index,
+      avg_price_per_kg: 1000 + index,
+      discount_depth_pct: 5,
+      min_price: 100 + index,
+      max_price: 100 + index,
+      in_stock_pct: 80,
+      discount_sku_pct: 10,
+      avg_rating: 4.5,
+      reviews_total: 100 + index * 2,
+      reviews_delta: 0,
+      sales_estimate: 1,
+      sales_gmv_estimate: 10,
+    }));
+    const synthetic = summarizeDailyRange(syntheticRows);
+    check("30 строк: product_count последнего дня", synthetic.productCount, 10);
+    check("30 строк: reviews_delta (158-100)", synthetic.reviewsDelta, 58);
+    check("30 строк: sales_estimate сумма", synthetic.salesEstimate, 30);
+    check("30 строк: sales_gmv_estimate сумма", synthetic.salesGmvEstimate, 300);
+    check("30 строк: price_change_pct (129-100)/100", synthetic.priceChangePct, 29);
+    check(
+      "30 строк: avg_price взвешен по product_count",
+      synthetic.avgPrice,
+      (Array.from({ length: 30 }, (_, index) => (100 + index) * 10).reduce((a, b) => a + b, 0)) /
+        (30 * 10),
+    );
+
+    console.log("\n4) SQL дельта-снимков: JOIN к последнему снимку (как в ingest)");
+    const latest = db
+      .prepare(
+        `SELECT p.id, ds.date AS snap_date, ds.price AS snap_price
+           FROM products p
+           LEFT JOIN daily_snapshots ds
+             ON ds.product_id = p.id
+            AND ds.date = (SELECT MAX(s2.date) FROM daily_snapshots s2
+                            WHERE s2.product_id = p.id)
+          WHERE p.shop_id = 91 AND p.is_current = 1 AND p.id IN (92, 97)
+          ORDER BY p.id`,
+      )
+      .all() as Array<{ id: number; snap_date: string | null; snap_price: number | null }>;
+    check(
+      "последний снимок ebook (D1, 300) и paperbook изд.2 (D3, 505)",
+      latest,
+      [
+        { id: 92, snap_date: D1, snap_price: 300 },
+        { id: 97, snap_date: D3, snap_price: 505 },
+      ],
+    );
+
+    console.log("\n5) Watermark guard: payload_date + job_state");
+    check("maxOkIngestFinishedAt(D3)", await maxOkIngestFinishedAt(executor, D3), "2026-12-03T01:15:00.000Z");
+    check("maxOkIngestFinishedAt(пустая дата) = ''", await maxOkIngestFinishedAt(executor, D15), "");
+    check("getJobState до записи = null", await getJobState(executor, "day:2026-12-03"), null);
+    await setJobState(executor, "day:2026-12-03", "2026-12-03T01:15:00.000Z");
+    check("getJobState после записи", await getJobState(executor, "day:2026-12-03"), "2026-12-03T01:15:00.000Z");
+    await setJobState(executor, "day:2026-12-03", "2026-12-03T02:00:00.000Z");
+    check("setJobState идемпотентен по ключу", await getJobState(executor, "day:2026-12-03"), "2026-12-03T02:00:00.000Z");
+
+    console.log("\n6) Отсечение in_stock=false: новинка пропущена, существующий SKU зафиксирован");
+    const d1Gateway = new NodeD1Database(db);
+    const beforeProducts = Number(
+      (db.prepare("SELECT COUNT(*) AS n FROM products WHERE shop_id = 91").get() as { n: number }).n,
+    );
+    const newOutOfStock = productRecord({
+      sku: "mif:new-oos",
+      external_id: "mif:new-oos",
+      name: "Новая мертвая книга",
+      in_stock: false,
+      stock: 0,
+      price: 450,
+    });
+    const existingOutOfStock = productRecord({
+      sku: "mif:book-a:ebook",
+      external_id: "mif:book-a",
+      name: "Книга A (электронная)",
+      in_stock: false,
+      stock: null,
+      price: 300,
+      reviews_count: 40,
+    });
+    const ingestPayload: IngestPayload = {
+      shop: "mifx",
+      collected_at: `${D4}T10:00:00.000Z`,
+      source: "cli",
+      full: false,
+      is_final: true,
+      products: [newOutOfStock, existingOutOfStock],
+    };
+    const ingestResult = await ingestBatch(d1Gateway, ingestPayload);
+    check("ingest: skipped_out_of_stock", ingestResult.skipped_out_of_stock, 1);
+    check("ingest: created (новинка не создана)", ingestResult.created, 0);
+    check("ingest: snapshots_upserted (переход существующего SKU)", ingestResult.snapshots_upserted, 1);
+    const afterProducts = Number(
+      (db.prepare("SELECT COUNT(*) AS n FROM products WHERE shop_id = 91").get() as { n: number }).n,
+    );
+    check("ingest: products не выросло", afterProducts, beforeProducts);
+    const newProductRows = Number(
+      (
+        db
+          .prepare("SELECT COUNT(*) AS n FROM products WHERE shop_id = 91 AND sku = 'mif:new-oos'")
+          .get() as { n: number }
+      ).n,
+    );
+    check("ingest: product для новинки отсутствует", newProductRows, 0);
+    const newSnapshotRows = Number(
+      (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS n
+               FROM daily_snapshots ds
+               JOIN products p ON p.id = ds.product_id
+              WHERE p.shop_id = 91 AND p.sku = 'mif:new-oos'`,
+          )
+          .get() as { n: number }
+      ).n,
+    );
+    check("ingest: снимок новинки отсутствует", newSnapshotRows, 0);
+    const transition = db
+      .prepare("SELECT in_stock FROM daily_snapshots WHERE product_id = 92 AND date = ?")
+      .get(D4) as { in_stock: number } | undefined;
+    check("ingest: существующий SKU зафиксировал переход в out_of_stock", transition?.in_stock ?? null, 0);
+
+    console.log("\n7) Делистинг по отсутствию свежих снимков (14 дней)");
     db.prepare(
       `UPDATE products
           SET is_active = 0, updated_at = datetime('now')
@@ -299,36 +553,86 @@ async function main(): Promise<void> {
     check("Книга A изд.2 (снимок D3) жива", byId.get(97), 1);
     check("закрытая версия SCD-2 не тронута делистингом", byId.get(91), 1);
 
-    console.log("\n5) Watermark guard: payload_date + job_state");
-    check("maxOkIngestFinishedAt(D3)", await maxOkIngestFinishedAt(executor, D3), "2026-12-03T01:15:00.000Z");
-    check("maxOkIngestFinishedAt(пустая дата) = ''", await maxOkIngestFinishedAt(executor, D15), "");
-    check("getJobState до записи = null", await getJobState(executor, "day:2026-12-03"), null);
-    await setJobState(executor, "day:2026-12-03", "2026-12-03T01:15:00.000Z");
-    check("getJobState после записи", await getJobState(executor, "day:2026-12-03"), "2026-12-03T01:15:00.000Z");
-    await setJobState(executor, "day:2026-12-03", "2026-12-03T02:00:00.000Z");
-    check("setJobState идемпотентен по ключу", await getJobState(executor, "day:2026-12-03"), "2026-12-03T02:00:00.000Z");
+    console.log("\n8) TTL-кэш справочников (1 час)");
+    let now = 0;
+    let loads = 0;
+    const cache = new TtlCache<string>({ ttlSeconds: 3600, now: () => now });
+    const loader = async (): Promise<string> => {
+      loads += 1;
+      return `value-${loads}`;
+    };
+    check("TTL: первый вызов грузит", await cache.get("categories:1", loader), "value-1");
+    check("TTL: повторный вызов из кэша", await cache.get("categories:1", loader), "value-1");
+    check("TTL: loader вызван один раз", loads, 1);
+    now = 3_600_000 - 1;
+    check("TTL: за миллисекунду до истечения — кэш", await cache.get("categories:1", loader), "value-1");
+    now = 3_600_000;
+    check("TTL: ровно через час — перезагрузка", await cache.get("categories:1", loader), "value-2");
+    check("TTL: loader вызван дважды", loads, 2);
 
-    console.log("\n6) SQL дельта-снимков: JOIN к последнему снимку (как в ingest)");
-    const latest = db
-      .prepare(
-        `SELECT p.id, ds.date AS snap_date, ds.price AS snap_price
-           FROM products p
-           LEFT JOIN daily_snapshots ds
-             ON ds.product_id = p.id
-            AND ds.date = (SELECT MAX(s2.date) FROM daily_snapshots s2
-                            WHERE s2.product_id = p.id)
-          WHERE p.shop_id = 91 AND p.is_current = 1 AND p.id IN (92, 97)
-          ORDER BY p.id`,
-      )
-      .all() as Array<{ id: number; snap_date: string | null; snap_price: number | null }>;
-    check(
-      "последний снимок ebook (D1, 300) и paperbook изд.2 (D3, 505)",
-      latest,
-      [
-        { id: 92, snap_date: D1, snap_price: 300 },
-        { id: 97, snap_date: D3, snap_price: 505 },
-      ],
-    );
+    console.log("\n9) Клиентский state-файл .json.gz (GitHub Actions)");
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ingest-state-"));
+    try {
+      const stateFile = path.join(stateDir, ".cache", "state-mif.json.gz");
+      const base = productRecord({
+        sku: "mif:book-a:ebook",
+        external_id: "mif:book-a",
+        name: "Книга A (электронная)",
+        price: 300,
+        in_stock: true,
+      });
+      const state = emptyState();
+      updateStateForChunk(state, [base], D1);
+      writeState(stateFile, state);
+
+      const gzipMagic = fs.readFileSync(stateFile);
+      check("state: файл gzip (1f 8b)", [gzipMagic[0], gzipMagic[1]], [0x1f, 0x8b]);
+      const restored = readState(stateFile);
+      check("state: round-trip sku/hash", restored.skus[base.sku]?.h, recordHash(base));
+      check("state: round-trip дата heartbeat", restored.skus[base.sku]?.d, D1);
+
+      check(
+        "state: неизменный SKU пропущен через 5 дней",
+        filterByState([base], restored, "2026-12-06", false),
+        { toSend: [], skipped: [base] },
+      );
+      check(
+        "state: heartbeat через 6 дней — отправляем",
+        filterByState([base], restored, "2026-12-07", false).toSend.length,
+        1,
+      );
+      const changed = { ...base, price: 999 };
+      check(
+        "state: изменённый хэш — отправляем",
+        filterByState([changed], restored, "2026-12-02", false).toSend.length,
+        1,
+      );
+      check(
+        "state: --force-full отправляет всё",
+        filterByState([base], restored, "2026-12-02", true).toSend.length,
+        1,
+      );
+
+      const oos = productRecord({
+        sku: "mif:book-new",
+        external_id: "mif:book-new",
+        name: "Новинка",
+        in_stock: false,
+      });
+      const inStock = { ...oos, in_stock: true };
+      const oosState = emptyState();
+      updateStateForChunk(oosState, [oos], D1);
+      check(
+        "state: появление in_stock=true меняет хэш и товар уходит",
+        filterByState([inStock], oosState, D2, false).toSend.length,
+        1,
+      );
+
+      pruneState(restored, [base.sku]);
+      check("state: prune оставляет только текущий каталог", Object.keys(restored.skus), [base.sku]);
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
   } finally {
     db.close();
     try {
@@ -344,7 +648,7 @@ async function main(): Promise<void> {
     for (const failure of failures) console.error(`  ✗ ${failure}`);
     process.exitCode = 1;
   } else {
-    console.log("ПРОВЕРКА ПРОЙДЕНА: все инварианты аудита выполняются");
+    console.log("ПРОВЕРКА ПРОЙДЕНА: все инварианты сверхлёгкой архитектуры выполняются");
   }
 }
 

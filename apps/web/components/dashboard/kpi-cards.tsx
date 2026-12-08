@@ -75,7 +75,7 @@ export function KpiCards({ kpi }: { kpi: KpiSummary }) {
             </p>
           )}
           <p className="mt-0.5 text-xs">
-            <Delta value={kpi.priceChangePct} suffix="%" /> к прошлому периоду
+            <Delta value={kpi.priceChangePct} suffix="%" /> за интервал
           </p>
         </CardContent>
       </Card>
@@ -105,7 +105,7 @@ export function KpiCards({ kpi }: { kpi: KpiSummary }) {
             {kpi.avgRating == null ? "—" : kpi.avgRating.toFixed(2).replace(".", ",")}
           </div>
           <p className="mt-1 text-xs">
-            <Delta value={kpi.ratingDelta} /> к прошлому периоду
+            <Delta value={kpi.ratingDelta} /> за интервал
           </p>
         </CardContent>
       </Card>
@@ -165,14 +165,15 @@ export function KpiCards({ kpi }: { kpi: KpiSummary }) {
       <Card>
         <CardHeader className="pb-2">
           <CardTitle className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            Период
+            Интервал
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <div className="text-lg font-semibold leading-tight">{formatPeriodKey(kpi.periodKey)}</div>
+          <div className="text-sm font-semibold leading-tight">
+            {formatPeriodKey(kpi.from)} — {formatPeriodKey(kpi.to)}
+          </div>
           <p className="mt-1 text-xs text-muted-foreground">
-            сравнение:{" "}
-            {kpi.previousPeriodKey ? formatPeriodKey(kpi.previousPeriodKey) : "нет предыдущего"}
+            {formatNumber(kpi.rangeDays)} дн. · сравнение первого и последнего дня
           </p>
         </CardContent>
       </Card>

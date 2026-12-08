@@ -2,16 +2,15 @@
 
 import { useTransition } from "react";
 import { usePathname, useRouter } from "next/navigation";
+import { RANGE_PRESETS, type RangePreset } from "@analytics/shared";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
-import { formatPeriodKey } from "@/lib/format";
-import type { PeriodType } from "@analytics/shared";
 import {
   DIMENSIONS,
   DIMENSION_LABELS,
-  PERIOD_LABELS,
   STOCK_SCOPE_FILTERS,
   STOCK_SCOPE_LABELS,
   type CategoryOption,
@@ -30,9 +29,10 @@ interface ControlBarProps {
   dimension: Dimension;
   value: string;
   stockFilter: StockScopeFilter;
-  periodType: PeriodType;
-  periodKey: string;
-  periodKeys: string[];
+  /** Гибкий интервал: пресет + произвольные даты from/to. */
+  from: string;
+  to: string;
+  preset: RangePreset;
   searchParams: Record<string, string | undefined>;
 }
 
@@ -57,9 +57,9 @@ export function ControlBar({
   dimension,
   value,
   stockFilter,
-  periodType,
-  periodKey,
-  periodKeys,
+  from,
+  to,
+  preset,
   searchParams,
 }: ControlBarProps) {
   const router = useRouter();
@@ -69,6 +69,8 @@ export function ControlBar({
   const navigate = (updates: Record<string, string | undefined>) => {
     const params = new URLSearchParams();
     for (const [key, current] of Object.entries(searchParams)) {
+      // period/key — устаревшие параметры жёсткого День/Месяц/Квартал/Год.
+      if (key === "period" || key === "key") continue;
       if (current != null && current !== "") params.set(key, current);
     }
     for (const [key, next] of Object.entries(updates)) {
@@ -121,7 +123,7 @@ export function ControlBar({
         pending && "opacity-60",
       )}
     >
-      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-[1.1fr_1fr_1.2fr_0.7fr_0.85fr_0.9fr_auto]">
+      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-[1.1fr_1fr_1.2fr_0.9fr_0.75fr_0.75fr_0.9fr_auto]">
         <div className="space-y-1.5">
           <Label htmlFor="shop">Магазин</Label>
           <Select
@@ -140,7 +142,6 @@ export function ControlBar({
               navigate({
                 shop: event.target.value,
                 value: undefined,
-                key: undefined,
                 ...(resetDimension ? { dimension: undefined } : {}),
               });
             }}
@@ -159,7 +160,7 @@ export function ControlBar({
             id="dimension"
             value={effectiveDimension}
             onChange={(event) =>
-              navigate({ dimension: event.target.value, value: undefined, key: undefined })
+              navigate({ dimension: event.target.value, value: undefined })
             }
           >
             {availableDimensions.map((item) => (
@@ -176,9 +177,7 @@ export function ControlBar({
             id="value"
             value={isShop ? "" : value}
             disabled={isShop || valueOptions.length === 0}
-            onChange={(event) =>
-              navigate({ value: event.target.value, key: undefined })
-            }
+            onChange={(event) => navigate({ value: event.target.value })}
           >
             {isShop ? (
               <option value="">Все категории</option>
@@ -195,20 +194,49 @@ export function ControlBar({
         </div>
 
         <div className="space-y-1.5">
-          <Label htmlFor="period">Период</Label>
+          <Label htmlFor="range-preset">Интервал</Label>
           <Select
-            id="period"
-            value={periodType}
+            id="range-preset"
+            value={preset}
             onChange={(event) =>
-              navigate({ period: event.target.value, key: undefined })
+              navigate({ preset: event.target.value, from: undefined, to: undefined })
             }
           >
-            {(Object.keys(PERIOD_LABELS) as PeriodType[]).map((item) => (
-              <option key={item} value={item}>
-                {PERIOD_LABELS[item]}
+            {RANGE_PRESETS.map((item) => (
+              <option key={item.value} value={item.value}>
+                {item.label}
               </option>
             ))}
+            {preset === "custom" ? <option value="custom">Свой диапазон</option> : null}
           </Select>
+        </div>
+
+        <div className="space-y-1.5">
+          <Label htmlFor="from">С даты</Label>
+          <Input
+            id="from"
+            type="date"
+            value={from}
+            max={to}
+            onChange={(event) => {
+              if (!event.target.value) return;
+              navigate({ from: event.target.value, to, preset: undefined });
+            }}
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <Label htmlFor="to">По дату</Label>
+          <Input
+            id="to"
+            type="date"
+            value={to}
+            min={from}
+            onChange={(event) => {
+              if (!event.target.value) return;
+              navigate({ from, to: event.target.value, preset: undefined });
+            }}
+          />
         </div>
 
         <div className="space-y-1.5">
@@ -216,35 +244,13 @@ export function ControlBar({
           <Select
             id="stock"
             value={stockFilter}
-            onChange={(event) =>
-              navigate({ stock_scope: event.target.value, key: undefined })
-            }
+            onChange={(event) => navigate({ stock_scope: event.target.value })}
           >
             {STOCK_SCOPE_FILTERS.map((item) => (
               <option key={item} value={item}>
                 {STOCK_SCOPE_LABELS[item]}
               </option>
             ))}
-          </Select>
-        </div>
-
-        <div className="space-y-1.5">
-          <Label htmlFor="key">Дата / период</Label>
-          <Select
-            id="key"
-            value={periodKey}
-            disabled={periodKeys.length === 0}
-            onChange={(event) => navigate({ key: event.target.value })}
-          >
-            {periodKeys.length === 0 ? (
-              <option value={periodKey}>Нет данных</option>
-            ) : (
-              periodKeys.map((key) => (
-                <option key={key} value={key}>
-                  {formatPeriodKey(key)}
-                </option>
-              ))
-            )}
           </Select>
         </div>
 

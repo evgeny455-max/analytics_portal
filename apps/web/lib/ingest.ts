@@ -96,6 +96,7 @@ interface Counters {
   updated: number;
   snapshots: number;
   deactivated: number;
+  skippedOutOfStock: number;
 }
 
 function chunk<T>(items: T[], size: number): T[][] {
@@ -174,7 +175,13 @@ export async function ingestBatch(
     .run();
   const runId = Number(runInsert.meta.last_row_id ?? 0);
 
-  const counters: Counters = { created: 0, updated: 0, snapshots: 0, deactivated: 0 };
+  const counters: Counters = {
+    created: 0,
+    updated: 0,
+    snapshots: 0,
+    deactivated: 0,
+    skippedOutOfStock: 0,
+  };
   const warnings: string[] = [];
 
   try {
@@ -244,6 +251,7 @@ export async function ingestBatch(
       updated: counters.updated,
       snapshots_upserted: counters.snapshots,
       deactivated: counters.deactivated,
+      skipped_out_of_stock: counters.skippedOutOfStock,
       warnings,
     };
   } catch (error) {
@@ -351,6 +359,18 @@ async function ingestGroup(
     }
 
     const current = existing.get(record.sku);
+
+    // Отсечение «мёртвых» новинок при первой загрузке: если SKU ещё нет в
+    // products и товар сразу пришёл без наличия — не создаём ни product,
+    // ни теги, ни снимок. Это не теряет аналитику: когда товар появится в
+    // наличии, его SKU придёт с in_stock = true и будет создан как обычно.
+    // Уже существующий товар ниже проходит через дельта-снимок и фиксирует
+    // переход в out_of_stock (важно для анализа вымывания ассортимента).
+    if (!current && record.in_stock === false) {
+      counters.skippedOutOfStock += 1;
+      continue;
+    }
+
     const attributesJson = record.attributes ? JSON.stringify(record.attributes) : null;
     // true, когда целевая строка товара создаётся в этом же батче и её id
     // неизвестен в JS (новый товар или новая версия SCD-2): теги и снимок

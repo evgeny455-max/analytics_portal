@@ -23,6 +23,11 @@ on:
         description: "Сколько карточек на магазин (пусто = полный прогон)"
         required: false
         default: ""
+      force_full:
+        description: "Игнорировать дельта-кэш и отправить все SKU"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -89,6 +94,16 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Restore ingest delta state
+        # Дельта-кэш SKU: при неизменном хэше и свежем heartbeat товар не
+        # отправляется повторно. Кэш обновляется после успешного прогона.
+        uses: actions/cache@v4
+        with:
+          path: .cache/state-${{ matrix.shop }}.json.gz
+          key: ingest-state-${{ matrix.shop }}-${{ github.run_id }}
+          restore-keys: |
+            ingest-state-${{ matrix.shop }}-
+
       - name: Stagger start
         # Разносим старты магазинов (до 5 минут): меньше одновременных
         # больших батчей в один D1 и локов на уровне записи SQLite.
@@ -102,6 +117,7 @@ jobs:
           PROXY_URL: ${{ secrets.PROXY_URL }}
           # Ввод workflow_dispatch — только через env (не в shell)
           LIMIT_INPUT: ${{ github.event.inputs.limit }}
+          FORCE_FULL_INPUT: ${{ github.event.inputs.force_full }}
           SHOP: ${{ matrix.shop }}
         run: |
           set -euo pipefail
@@ -120,10 +136,20 @@ jobs:
             MAX_DELAY=700
           fi
 
+          # --force-full по кнопке или автоматически 1-го числа каждого
+          # месяца (refresh state и полная сверка каталога).
+          FORCE_FULL_FLAG=""
+          if [ "${FORCE_FULL_INPUT}" = "true" ] || [ "$(date -u +%d)" = "01" ]; then
+            FORCE_FULL_FLAG="--force-full"
+            echo "Дельта-кэш отключён (force-full)"
+          fi
+          STATE_FILE=".cache/state-${SHOP}.json.gz"
+
           if [ -n "${LIMIT_INPUT}" ]; then
             echo "Тестовый прогон: shop=${SHOP}, limit=${LIMIT_INPUT} (без делистинга)"
             pnpm ingest --shop "${SHOP}" --endpoint "${INGEST_URL}" --token "${INGEST_TOKEN}" \
               --chunk-size 150 --limit "${LIMIT_INPUT}" \
+              --state-file "${STATE_FILE}" ${FORCE_FULL_FLAG} \
               --min-delay "${MIN_DELAY}" --max-delay "${MAX_DELAY}" --source github-actions
           else
             echo "Полный прогон: shop=${SHOP} (full-run, разрешает делистинг)"
@@ -131,5 +157,6 @@ jobs:
             # и компактнее атомарные батчи D1.
             pnpm ingest --shop "${SHOP}" --endpoint "${INGEST_URL}" --token "${INGEST_TOKEN}" \
               --chunk-size 150 --all \
+              --state-file "${STATE_FILE}" ${FORCE_FULL_FLAG} \
               --min-delay "${MIN_DELAY}" --max-delay "${MAX_DELAY}" --source github-actions
           fi
