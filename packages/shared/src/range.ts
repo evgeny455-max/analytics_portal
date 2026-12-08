@@ -87,7 +87,12 @@ export function deriveReviewsDeltas(
   rows: readonly DailyMetricLike[],
   baseline?: DailyMetricLike | null,
 ): Array<number | null> {
-  let previous = num(baseline?.reviews_total);
+  // Пустой пул (product_count = 0) пишет reviews_total = 0 даже когда
+  // товаров в нём нет: как база для дельты он завысил бы «прирост» первого
+  // дня на весь reviews_total интервала. Такую базовую строку игнорируем.
+  const usableBaseline =
+    baseline != null && (num(baseline.product_count) ?? 0) > 0 ? baseline : null;
+  let previous = num(usableBaseline?.reviews_total);
   return rows.map((row) => {
     const total = num(row.reviews_total);
     let delta: number | null = null;

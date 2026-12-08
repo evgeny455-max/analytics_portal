@@ -46,10 +46,12 @@ export async function GET(): Promise<Response> {
       },
     );
   } catch (error) {
+    // Детали ошибки D1 (SQL/схема) не должны уходить в публичный ответ.
+    console.error("health check failed", error);
     return NextResponse.json(
       {
         ok: false,
-        error: error instanceof Error ? error.message : String(error),
+        error: "database_unavailable",
       },
       { status: 500, headers: { "Cache-Control": "no-store" } },
     );

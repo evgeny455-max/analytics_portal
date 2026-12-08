@@ -20,15 +20,17 @@ const PUBLIC_EXACT = new Set([
   "/login",
   "/robots.txt",
   "/sitemap.xml",
+  "/favicon.ico",
+  "/_headers",
 ]);
 
 const PUBLIC_PREFIXES = ["/_next/", "/static/", "/images/"];
 
 function isPublic(pathname: string): boolean {
   if (PUBLIC_EXACT.has(pathname)) return true;
-  if (PUBLIC_PREFIXES.some((prefix) => pathname.startsWith(prefix))) return true;
-  // public/ файлы (иконки, шрифты, _headers и т.п.)
-  return /\.[a-z0-9]{2,8}$/i.test(pathname);
+  // Явный allowlist вместо regex по «файловому суффиксу»: иначе путь
+  // вроде /products/foo.jpg считался публичным и обходил middleware.
+  return PUBLIC_PREFIXES.some((prefix) => pathname.startsWith(prefix));
 }
 
 export async function middleware(request: NextRequest): Promise<NextResponse> {

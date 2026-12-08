@@ -5,7 +5,6 @@ import {
   maxOkIngestFinishedAt,
   rollupDay,
   setJobState,
-  type SqlExecutor,
 } from "@analytics/db";
 import { toDateKey } from "@analytics/shared";
 import { D1Executor, type D1Database } from "./d1";
@@ -57,7 +56,7 @@ export default {
   },
 };
 
-async function runDaily(executor: SqlExecutor, now: Date): Promise<void> {
+async function runDaily(executor: D1Executor, now: Date): Promise<void> {
   const today = toDateKey(now);
 
   // Freshness по всем активным магазинам (не только первому пилоту)
@@ -92,8 +91,9 @@ async function runDaily(executor: SqlExecutor, now: Date): Promise<void> {
 
   // Одно-строчная ротация старых логов: 30 дней достаточно freshness,
   // watchdog и watermark-guard; дальше ingest_runs только раздувает БД.
+  // date(...) нормализует ISO ('T'/'Z') и datetime('now') к YYYY-MM-DD.
   const rotated = await executor.run(
-    `DELETE FROM ingest_runs WHERE started_at < datetime('now', '-${INGEST_RUN_RETENTION_DAYS} day')`,
+    `DELETE FROM ingest_runs WHERE date(started_at) < date('now', '-${INGEST_RUN_RETENTION_DAYS} day')`,
   );
 
   console.log(
@@ -106,6 +106,10 @@ async function runDaily(executor: SqlExecutor, now: Date): Promise<void> {
       dayRows,
       skippedDays,
       rotatedRuns: rotated.changes ?? 0,
+      // Бюджет D1: воркер — главный потребитель rows_read; логируем, чтобы
+      // пробой дневного лимита Free (5M) был виден до 500-х от D1.
+      rowsRead: executor.rowsRead,
+      rowsWritten: executor.rowsWritten,
     }),
   );
 }

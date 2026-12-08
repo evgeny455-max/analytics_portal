@@ -14,6 +14,7 @@ import {
 } from "@analytics/db";
 import {
   TtlCache,
+  resolveRange,
   summarizeDailyRange,
   type DailyMetricLike,
   type IngestPayload,
@@ -371,8 +372,15 @@ async function main(): Promise<void> {
     await rollupDay(executor, D8);
     const mifShopD8 = metricRow(db, "shop", "91", "all", "day", D8);
     check(
-      "shop 1, D8: carry-окно 7 дней — «тихие» ebook/C (D1) выпали, A(D3)+B(D8) живы",
+      "shop 1, D8: carry-окно 13 дней — «тихие» ebook/C (D1) ещё видны",
       mifShopD8?.["product_count"] ?? null,
+      4,
+    );
+    await rollupDay(executor, D15);
+    const mifShopD15 = metricRow(db, "shop", "91", "all", "day", D15);
+    check(
+      "shop 1, D15: граница carry 13 дней — снимки D1 выпали, A(D3)+B(D8) живы",
+      mifShopD15?.["product_count"] ?? null,
       2,
     );
 
@@ -380,6 +388,7 @@ async function main(): Promise<void> {
     const d1 = asDailyRow(db, D1);
     const d3 = asDailyRow(db, D3);
     const d8 = asDailyRow(db, D8);
+    const d15 = asDailyRow(db, D15);
     const week = summarizeDailyRange([d1, d3]);
     check("7 дней: product_count последнего дня", week.productCount, 4);
     check("7 дней: price_start первого дня", week.priceStart, 200);
@@ -394,17 +403,50 @@ async function main(): Promise<void> {
       (200 * 3 + 276.25 * 4) / 7,
     );
 
-    const month = summarizeDailyRange([d1, d3, d8]);
+    const month = summarizeDailyRange([d1, d3, d8, d15]);
     check("30 дней: product_count последнего дня", month.productCount, 2);
     check("30 дней: price_end последнего дня", month.priceEnd, 352.5);
     check("30 дней: price_change_pct (352.5-200)/200", month.priceChangePct, 76.25);
-    check("30 дней: reviews_delta сумма (60+0)", month.reviewsDelta, 60);
+    check("30 дней: reviews_delta сумма (60+0+0)", month.reviewsDelta, 60);
     check("30 дней: sales_estimate сумма", month.salesEstimate, 2);
     check(
       "30 дней: avg_price взвешен по product_count",
       month.avgPrice,
-      (200 * 3 + 276.25 * 4 + 352.5 * 2) / 9,
+      (200 * 3 + 276.25 * 4 + 276.25 * 4 + 352.5 * 2) / 13,
     );
+
+    // Пул без товаров пишет product_count=0/reviews_total=0 — такая базовая
+    // строка не должна завышать дельту первого дня.
+    const emptyBaseline: DailyMetricLike = {
+      ...d1,
+      period_key: "2026-11-30",
+      product_count: 0,
+      reviews_total: 0,
+      reviews_delta: 0,
+    };
+    const withEmptyBaseline = summarizeDailyRange([d1, d3], emptyBaseline);
+    check(
+      "usableBaseline: пустая база игнорируется, дельта = 120-60",
+      withEmptyBaseline.reviewsDelta,
+      60,
+    );
+
+    // Fallback «1 день»: до ночного cron сегодняшний день пуст, интервал
+    // сдвигается на MAX(period_key); проверяем сам расчёт диапазона.
+    const latestDay = db
+      .prepare(
+        `SELECT MAX(period_key) AS latest FROM aggregated_metrics
+          WHERE scope_type = 'shop' AND scope_ref = '91' AND stock_filter = 'all'
+            AND period_type = 'day'`,
+      )
+      .get() as { latest: string | null };
+    check("fallback 1d: последний доступный день", latestDay.latest, D15);
+    const oneDay = resolveRange({ to: latestDay.latest ?? D15, preset: "1d" });
+    check("fallback 1d: интервал схлопывается в последний день", {
+      from: oneDay.from,
+      to: oneDay.to,
+      rangeDays: oneDay.rangeDays,
+    }, { from: D15, to: D15, rangeDays: 1 });
 
     // Ровно 30 строк: суммы и «последний день» не зависят от количества строк.
     const syntheticRows: DailyMetricLike[] = Array.from({ length: 30 }, (_, index) => ({
@@ -592,13 +634,13 @@ async function main(): Promise<void> {
       check("state: round-trip дата heartbeat", restored.skus[base.sku]?.d, D1);
 
       check(
-        "state: неизменный SKU пропущен через 5 дней",
-        filterByState([base], restored, "2026-12-06", false),
+        "state: неизменный SKU пропущен через 6 дней",
+        filterByState([base], restored, "2026-12-07", false),
         { toSend: [], skipped: [base] },
       );
       check(
-        "state: heartbeat через 6 дней — отправляем",
-        filterByState([base], restored, "2026-12-07", false).toSend.length,
+        "state: heartbeat через 7 дней — отправляем",
+        filterByState([base], restored, "2026-12-08", false).toSend.length,
         1,
       );
       const changed = { ...base, price: 999 };
@@ -625,6 +667,16 @@ async function main(): Promise<void> {
       check(
         "state: появление in_stock=true меняет хэш и товар уходит",
         filterByState([inStock], oosState, D2, false).toSend.length,
+        1,
+      );
+      check(
+        "state: мёртвый SKU пропущен через 26 дней",
+        filterByState([oos], oosState, "2026-12-27", false).toSend.length,
+        0,
+      );
+      check(
+        "state: мёртвый heartbeat через 27 дней — отправляем",
+        filterByState([oos], oosState, "2026-12-28", false).toSend.length,
         1,
       );
 

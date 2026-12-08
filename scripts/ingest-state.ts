@@ -21,7 +21,19 @@ import type { ProductRecord } from "@analytics/shared";
  */
 
 export const STATE_VERSION = 1;
-export const STATE_HEARTBEAT_DAYS = 6;
+/**
+ * Heartbeat живого (in_stock=true) SKU. Должен совпадать с серверным
+ * SNAPSHOT_HEARTBEAT_DAYS (7): иначе очередная отправка не пишет снимок,
+ * и rollup carry-forward теряет товар из product_count между heartbeat'ами.
+ */
+export const STATE_HEARTBEAT_DAYS = 7;
+/**
+ * Heartbeat «мёртвой» карточки (in_stock=false): сервер такие новинки
+ * отбрасывает, поэтому нет смысла гонять их каждую неделю. Хэш изменится
+ * сразу, как только товар появится в наличии (in_stock участвует в хэше),
+ * и SKU уйдёт на сервер вне зависимости от этого интервала.
+ */
+export const STATE_DEAD_HEARTBEAT_DAYS = 27;
 
 export interface SkuState {
   h: string;
@@ -150,7 +162,7 @@ export interface StateFilterResult {
  *  - --force-full → все;
  *  - нового SKU в state нет → отправляем;
  *  - хэш изменился → отправляем;
- *  - с даты heartbeat прошло >= 6 дней → отправляем (heartbeat);
+ *  - с даты heartbeat прошло >= 7 дней (27 для in_stock=false) → отправляем;
  *  - иначе — пропускаем (экономия трафика).
  */
 export function filterByState(
@@ -166,10 +178,13 @@ export function filterByState(
   for (const record of records) {
     const previous = state.skus[record.sku];
     const hash = recordHash(record);
+    const heartbeatDays = record.in_stock
+      ? STATE_HEARTBEAT_DAYS
+      : STATE_DEAD_HEARTBEAT_DAYS;
     const fresh =
       previous != null &&
       previous.h === hash &&
-      daysBetweenIso(previous.d, dateKey) < STATE_HEARTBEAT_DAYS;
+      daysBetweenIso(previous.d, dateKey) < heartbeatDays;
     if (fresh) skipped.push(record);
     else toSend.push(record);
   }

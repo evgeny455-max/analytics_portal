@@ -167,15 +167,19 @@ async function fetchMultiSeries(
 
   const topResult = await db
     .prepare(
-      `SELECT scope_ref, MAX(product_count) AS product_count
+      `SELECT scope_ref, product_count
          FROM aggregated_metrics
         WHERE scope_type = ? AND stock_filter = ? AND period_type = 'day'
-          AND period_key BETWEEN ? AND ?
-        GROUP BY scope_ref
+          AND period_key = (
+            SELECT MAX(period_key)
+              FROM aggregated_metrics
+             WHERE scope_type = ? AND stock_filter = ? AND period_type = 'day'
+               AND period_key BETWEEN ? AND ?
+          )
         ORDER BY product_count DESC
         LIMIT ?`,
     )
-    .bind(scopeType, stockFilter, from, to, MULTI_SERIES_LIMIT)
+    .bind(scopeType, stockFilter, scopeType, stockFilter, from, to, MULTI_SERIES_LIMIT)
     .all<{ scope_ref: string; product_count: number }>();
 
   const topRefs = (topResult.results ?? []).map((row) => row.scope_ref);
@@ -343,11 +347,11 @@ export async function getDashboardData(
   const scopeLabel = resolved.label;
 
   const stockFilter = parseStockFilter(params.stock);
-  const range = resolveRange({ from: params.from, to: params.to, preset: params.preset });
+  let range = resolveRange({ from: params.from, to: params.to, preset: params.preset });
 
   // Базовая строка (день до интервала) нужна только для дельты отзывов
   // первого дня; в KPI/серии она не попадает.
-  const baselineKey = addDays(range.from, -1);
+  let baselineKey = addDays(range.from, -1);
   let raw = await fetchDayRows(db, scopeType, scopeRef, stockFilter, baselineKey, range.to);
   let rows = raw.filter((row) => row.period_key >= range.from);
 
@@ -358,6 +362,27 @@ export async function getDashboardData(
     scopeRef = String(shop.id);
     raw = await fetchDayRows(db, scopeType, scopeRef, stockFilter, baselineKey, range.to);
     rows = raw.filter((row) => row.period_key >= range.from);
+  }
+
+  // Сегодняшний день материализуется только ночным cron'ом, поэтому пресет
+  // «1 день» до 06:30 MSK указывает в пустоту. Если пользователь не задал
+  // даты явно — сдвигаем интервал на последний доступный день среза.
+  if (rows.length === 0 && params.from == null && params.to == null) {
+    const latest = await db
+      .prepare(
+        `SELECT MAX(period_key) AS latest
+           FROM aggregated_metrics
+          WHERE scope_type = ? AND scope_ref = ? AND stock_filter = ?
+            AND period_type = 'day'`,
+      )
+      .bind(scopeType, scopeRef, stockFilter)
+      .first<{ latest: string | null }>();
+    if (latest?.latest) {
+      range = resolveRange({ to: latest.latest, preset: params.preset });
+      baselineKey = addDays(range.from, -1);
+      raw = await fetchDayRows(db, scopeType, scopeRef, stockFilter, baselineKey, range.to);
+      rows = raw.filter((row) => row.period_key >= range.from);
+    }
   }
 
   const baseline = raw.find((row) => row.period_key === baselineKey) ?? null;

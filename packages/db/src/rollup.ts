@@ -1,6 +1,6 @@
 import {
+  DELIST_AFTER_STALE_DAYS,
   SNAPSHOT_CARRY_WINDOW_DAYS,
-  SNAPSHOT_HEARTBEAT_DAYS,
 } from "@analytics/shared";
 import type { SqlExecutor, SqlParam, SqlStatement } from "./executor";
 
@@ -39,13 +39,14 @@ const BRAND_MIN_PRODUCT_COUNT = 3;
  * пропускал карточку на день; дальше N дней атрибуция сомнительна —
  * там могли быть циклы пополнения (аудит 1.6).
  *
- * Аудит дельта-снимков: окно обязано покрывать heartbeat
- * (SNAPSHOT_HEARTBEAT_DAYS) — иначе расход после «тихой» недели
- * (снимки не менялись, пока цена/остаток стояли на месте) терялся бы
- * целиком. Промежуточные изменения остатка всегда пишут снимок, поэтому
- * атрибуция внутри окна остается точной.
+ * Аудит дельта-снимков: окно обязано покрывать фактический heartbeat
+ * (клиентский дельта-кэш шлёт неизменный SKU раз в 7 дней) — иначе расход
+ * после «тихой» недели (снимки не менялись, пока цена/остаток стояли на
+ * месте) терялся бы целиком. Запас до 13 дней (DELIST_AFTER_STALE_DAYS)
+ * переживает и пропуски прогонов. Промежуточные изменения остатка всегда
+ * пишут снимок, поэтому атрибуция внутри окна остается точной.
  */
-export const DIFF_STOCK_MAX_GAP_DAYS = SNAPSHOT_HEARTBEAT_DAYS;
+export const DIFF_STOCK_MAX_GAP_DAYS = DELIST_AFTER_STALE_DAYS;
 
 interface MetricRow {
   scopeType: ScopeType;
@@ -239,11 +240,12 @@ function dayAggregateColumns(): string {
 /**
  * База дня: carry-forward (аудит дельта-снимков). Берём последний снимок
  * каждого живого товара (is_current/is_active) в окне до
- * SNAPSHOT_CARRY_WINDOW_DAYS дней — «тихие» дни без записей не выкалывают
- * товар из метрик. Движения остатков и decaf вынесены в CTE: раньше они
- * были коррелированными подзапросами НА КАЖДУЮ строку (~2 probes на снимок).
- * Окно работоспособно только вместе с ingest-heartbeat
- * (SNAPSHOT_HEARTBEAT_DAYS) — см. apps/web/lib/ingest.ts.
+ * SNAPSHOT_CARRY_WINDOW_DAYS (13) дней — «тихие» дни без записей не
+ * выкалывают товар из метрик. Доступ к снимкам идёт через узкий диапазон
+ * дат по idx_snapshots_date (CTE recent), а не коррелированным MAX(date)
+ * на каждую строку. Окно работоспособно вместе с ingest-heartbeat
+ * (SNAPSHOT_HEARTBEAT_DAYS=7): carry-запас 13 дней переживает ещё и
+ * пропуски прогонов до 6 дней — см. packages/shared/src/snapshot-policy.ts.
  */
 function dayBaseCte(): string {
   const roastRaw = `lower(json_extract(p.attributes, '$."Степень обжарки"'))`;
@@ -309,14 +311,19 @@ function dayBaseCte(): string {
       END AS roast_norm,
       ${processingNorm} AS processing_norm,
       (dc.product_id IS NOT NULL) AS is_decaf
-    FROM daily_snapshots ds
+    FROM (
+      -- Сначала узкий диапазон дат по idx_snapshots_date, затем last-date
+      -- каждого товара. Раньше коррелированный MAX(date) по ds.product_id
+      -- заставлял сканировать все накопленные снимки/все текущие товары.
+      SELECT product_id, MAX(date) AS last_date
+        FROM daily_snapshots
+       WHERE date <= ? AND date >= date(?, '-${SNAPSHOT_CARRY_WINDOW_DAYS} day')
+       GROUP BY product_id
+    ) recent
+    JOIN daily_snapshots ds
+      ON ds.product_id = recent.product_id AND ds.date = recent.last_date
     JOIN products p ON p.id = ds.product_id AND p.is_current = 1 AND p.is_active = 1
     LEFT JOIN decaf dc ON dc.product_id = ds.product_id
-    WHERE ds.date = (
-      SELECT MAX(s2.date) FROM daily_snapshots s2
-       WHERE s2.product_id = ds.product_id
-         AND s2.date <= ? AND s2.date >= date(?, '-${SNAPSHOT_CARRY_WINDOW_DAYS} day')
-    )
   ),
   perkg AS (
     SELECT shop_id, external_id, AVG(price * 1000.0 / weight_g) AS avg_price_per_g
