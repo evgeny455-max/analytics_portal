@@ -10,12 +10,14 @@ import { toDateKey } from "@analytics/shared";
 import { D1Executor, type D1Database } from "./d1";
 
 /**
- * Окно пересчета daily-задачи. Ингест GitHub Actions стартует в 00:10 UTC
- * (после сброса дневных квот D1) и при 20+ магазинах идёт несколько часов:
- * хвост прогона может наложиться на запуск daily-задачи. Раньше «вчера»
- * считалось один раз и навсегда — день с опоздавшими чанками оставался
- * битым. Окно гарантирует пересчёт: rollupDay и diffStock идемпотентны
- * (DELETE + INSERT за дату).
+ * Окно пересчета daily-задачи: [today − 3, today] включительно.
+ *
+ * Ингест GitHub Actions стартует в 00:10 UTC и при 20+ магазинах идёт
+ * до ~03:00 UTC; cron в 03:30 UTC считает в том числе СЕГОДНЯШНИЙ payload
+ * (offset 0) — витрина получает свежий день уже к 06:30 MSK, а не сутками
+ * позже. Хвостовые чанки, дописанные после запуска cron, повышают watermark
+ * (ingest_runs.payload_date) и пересчитываются окном в последующие дни.
+ * rollupDay и diffStock идемпотентны (DELETE + INSERT за дату).
  */
 const RECOMPUTE_WINDOW_DAYS = 3;
 
@@ -68,7 +70,7 @@ async function runDaily(executor: D1Executor, now: Date): Promise<void> {
   let movements = 0;
   let dayRows = 0;
   const skippedDays: string[] = [];
-  for (let offset = RECOMPUTE_WINDOW_DAYS; offset >= 1; offset -= 1) {
+  for (let offset = RECOMPUTE_WINDOW_DAYS; offset >= 0; offset -= 1) {
     const date = toDateKey(new Date(now.getTime() - offset * 86_400_000));
 
     // Guard пересчета (аудит бюджета D1): окно из 3 дней раньше
